@@ -398,3 +398,22 @@ class TestCacheMapVersion:
         self._seed(tmp_path, map_version=10)
         self.arming._run(tmp_path, lambda collection, base_path, **kwargs: None)
         assert "STALE" in self._labels(tmp_path)
+
+
+def test_a_routing_refusal_exits_1(tmp_path, monkeypatch, capsys):
+    """A collection two routing files claim must fail the daily's phase, not
+    return 0 and be logged as completed."""
+    (tmp_path / "data" / "c" / "documents").mkdir(parents=True)
+    dirs = []
+    for name in ("a", "b"):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "graph_routing.json").write_text(json.dumps({"collections": ["c"]}))
+        dirs.append(str(d))
+    monkeypatch.setattr("main.graph.graph_loader._AUTO_GLOB_DIRS", tuple(dirs))
+    monkeypatch.setattr(sys, "argv", ["x", "--collection", "c",
+                                      "--data-path", str(tmp_path / "data")])
+    with pytest.raises(SystemExit) as exc:
+        extract_entities_llm.main()
+    assert exc.value.code == 1
+    assert "list 'c'" in capsys.readouterr().out
