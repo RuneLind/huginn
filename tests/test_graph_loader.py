@@ -173,9 +173,7 @@ class TestResolveGraphOutputPath:
         out = resolve_graph_output_path("jira-issues", filename="jira_graph.json")
         assert out == rdir / "jira_graph.json"
 
-    def test_second_default_warns_first_wins(self, tmp_path, monkeypatch, caplog):
-        # Two configs both claiming "default": true is ambiguous — resolution
-        # follows _AUTO_GLOB_DIRS order, but the ambiguity must be surfaced.
+    def test_two_defaults_raise(self, tmp_path, monkeypatch):
         a = tmp_path / "a"
         a.mkdir()
         (a / "graph_routing.json").write_text(json.dumps({"default": True}))
@@ -183,10 +181,40 @@ class TestResolveGraphOutputPath:
         b.mkdir()
         (b / "graph_routing.json").write_text(json.dumps({"default": True}))
         monkeypatch.setattr("main.graph.graph_loader._AUTO_GLOB_DIRS", (str(a), str(b)))
-        with caplog.at_level(logging.WARNING, logger="main.graph.graph_loader"):
-            out = resolve_graph_output_path("x")
-        assert out == a / "x_llm_graph.json"
-        assert any("default" in r.message for r in caplog.records)
+        with pytest.raises(ValueError, match="default") as exc:
+            resolve_graph_output_path("x")
+        assert str(a) in str(exc.value) and str(b) in str(exc.value)
+
+    def test_collection_listed_twice_raises(self, tmp_path, monkeypatch):
+        # A git worktree of a sub-repo (huginn-sub-wt/) carries a copy of the
+        # routing file and sorts first; first-wins moved output into it.
+        wt = tmp_path / "huginn-sub-wt"
+        wt.mkdir()
+        (wt / "graph_routing.json").write_text(json.dumps({"collections": ["jira-issues"]}))
+        nav = tmp_path / "huginn-sub"
+        nav.mkdir()
+        (nav / "graph_routing.json").write_text(json.dumps({"collections": ["jira-issues"]}))
+        monkeypatch.setattr("main.graph.graph_loader._AUTO_GLOB_DIRS", (str(wt), str(nav)))
+        with pytest.raises(ValueError, match="jira-issues") as exc:
+            resolve_graph_output_path("jira-issues", filename="jira_graph.json")
+        assert str(wt) in str(exc.value) and str(nav) in str(exc.value)
+        # --output still bypasses routing.
+        out = tmp_path / "o.json"
+        assert resolve_graph_output_path("jira-issues", str(out)) == out
+
+    def test_duplicate_claim_on_other_collection_does_not_block(self, tmp_path, monkeypatch):
+        a = tmp_path / "a"
+        a.mkdir()
+        (a / "graph_routing.json").write_text(json.dumps({"collections": ["dup", "only-a"]}))
+        b = tmp_path / "b"
+        b.mkdir()
+        (b / "graph_routing.json").write_text(json.dumps({"collections": ["dup"], "default": True}))
+        c = tmp_path / "c"
+        c.mkdir()
+        (c / "graph_routing.json").write_text(json.dumps({"default": True}))
+        monkeypatch.setattr("main.graph.graph_loader._AUTO_GLOB_DIRS", (str(a), str(b), str(c)))
+        # Listed once → that dir, even though two files claim default.
+        assert resolve_graph_output_path("only-a") == a / "only-a_llm_graph.json"
 
 
 def _stamped_graph(stamp):

@@ -27,10 +27,9 @@ _LOCAL_GRAPH_DIR = "./scripts/knowledge_graph"
 def _discover_auto_glob_dirs():
     """Sub-repo graph dirs (sorted) followed by the local scripts dir.
 
-    ``sorted()`` is load-bearing: raw glob order is filesystem-dependent, and
-    ``resolve_graph_output_path`` picks the *first* dir marked ``"default": true``
-    and returns on the *first* dir listing a collection — so routing precedence
-    would otherwise be nondeterministic across machines.
+    ``sorted()`` keeps graph load order deterministic across machines (raw glob
+    order is filesystem-dependent). Output routing does not depend on it:
+    ``resolve_graph_output_path`` refuses a collection claimed by two dirs.
     """
     return tuple(sorted(glob.glob(_PRIVATE_SUBREPO_GLOB))) + (_LOCAL_GRAPH_DIR,)
 
@@ -89,7 +88,8 @@ def resolve_graph_output_path(collection, output=None, filename=None):
          dirs (the same private sub-repo dirs graph JSONs load from). A routing
          file either lists ``collection`` under ``"collections"`` — output then
          goes to that dir — or is marked ``"default": true`` to claim any
-         collection no other file lists.
+         collection no other file lists. Two files listing the collection, or
+         (for an unlisted one) two ``"default": true`` files, raise ``ValueError``.
       3. Otherwise raise ``ValueError`` — the caller must pass ``--output``.
 
     ``filename`` overrides the default ``<collection>_llm_graph.json`` output
@@ -102,7 +102,7 @@ def resolve_graph_output_path(collection, output=None, filename=None):
         return Path(output)
     filename = filename or f"{collection}_llm_graph.json"
 
-    default_dir = None
+    listed_dirs, default_dirs = [], []
     for search_dir in _AUTO_GLOB_DIRS:
         routing_path = Path(search_dir) / _ROUTING_CONFIG_NAME
         if not routing_path.exists():
@@ -113,18 +113,24 @@ def resolve_graph_output_path(collection, output=None, filename=None):
             logger.warning(f"Ignoring unreadable routing config {routing_path}: {e}")
             continue
         if collection in cfg.get("collections", []):
-            return Path(search_dir) / filename
-        if cfg.get("default"):
-            if default_dir is None:
-                default_dir = Path(search_dir)
-            else:
-                logger.warning(
-                    f"Multiple graph routing configs claim \"default\": true — "
-                    f"using {default_dir}, ignoring {routing_path}"
-                )
+            listed_dirs.append(Path(search_dir))
+        elif cfg.get("default"):
+            default_dirs.append(Path(search_dir))
 
-    if default_dir is not None:
-        return default_dir / filename
+    # Two claims are refused, never resolved by sort order: a git worktree of a
+    # sub-repo (huginn-sub-wt/) carries a copy of its routing file and sorts
+    # before it, so first-wins silently moved output and cache into the worktree.
+    for claims, kind in ((listed_dirs, f"list '{collection}'"),
+                         (default_dirs, 'claim "default": true')):
+        if len(claims) > 1:
+            raise ValueError(
+                f"{len(claims)} {_ROUTING_CONFIG_NAME} files {kind}: "
+                + ", ".join(str(d) for d in claims)
+                + ". Pass --output <path>, or remove the extra routing file "
+                "(a git worktree of a sub-repo carries a copy)."
+            )
+        if claims:
+            return claims[0] / filename
 
     raise ValueError(
         f"No output routing for collection '{collection}'. Pass --output <path>, "

@@ -306,8 +306,10 @@ def main():
     try:
         output_path = resolve_graph_output_path(args.collection, args.output)
     except ValueError as e:
+        # Non-zero, so the daily wrapper's llm_graph phase reports it rather than
+        # logging "completed" for a run that extracted nothing.
         print(f"Error: {e}")
-        return
+        sys.exit(1)
     cache_path = output_path.with_suffix(".cache.json")
 
     # Find all document JSON files
