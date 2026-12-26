@@ -8,7 +8,49 @@ Designed for zero overhead when disabled: callers either hold a real `SearchTrac
 a `NullSearchTrace`. Both expose the same surface; the null variant short-circuits
 every method to a no-op and returns sibling null collectors so the caller never branches.
 
-See docs/search-tracing-plan.md for the schema this produces.
+What ``to_dict`` gives (camelCase; places count from 0, times are milliseconds):
+
+- ``query``: ``raw`` and ``expanded`` text, ``detectedEntities``,
+  ``expansionTerms``, ``graphAnswered``, and ``rerankerSkipped`` with
+  ``rerankerSkipReason`` (``no_reranker``, ``caller_opted_out`` or
+  ``english_query``).
+- ``collections``: one block per collection and pass, so a corrective rescue
+  adds a second block for each. See below.
+- ``pools``: one entry per pass that ranked several collections as one list, and
+  absent when none did. ``collections`` is how many took part, ``candidates``
+  how many hits the common list had before it was cut, ``scored`` how many the
+  cross-encoder read (0 = not scored), ``rankMs`` and ``rerankMs`` the time.
+- ``response``: ``bestScore`` (before ``min_relevance``), ``noConfidentResults``,
+  ``retryHints``, ``droppedByMinRelevance``, ``reranked`` and ``corrective``.
+- ``totalMs`` and ``schemaVersion``. New keys do not raise the version.
+
+A block in ``collections`` has ``name``, ``indexer``, ``fetchK`` (how many hits
+the index was asked for; a hybrid index reads three times as many from each of
+its two lists), ``candidates``, ``confidence`` (``lowConfidence``,
+``bestScore``, the two thresholds and ``filteredCount``, the documents dropped as
+noise) and ``timingsMs`` (``indexFetch``, ``chunkLoad``, ``rerank``,
+``titleBoost``, ``assembly``, ``total``). After a common pass ``rerank`` is 0:
+the scoring is shared, and its time is in ``pools``, not in ``total``.
+
+A candidate is a passage that any stage saw: ``chunkId``, ``documentId`` and
+``docTitle`` (set for the hits that got a ``final`` place), and ``stages``.
+``headings``, ``kept`` and ``dropReason`` are there for a recorder that sets
+them; the search does not, so ``kept`` is always true. A hit without a ``final``
+place was cut before the results were built; one with it can still be left out
+of the answer (noise, a duplicate, a filter, the limit). Each stage has ``rank`` and
+``score``:
+
+- ``faiss``: place and distance in the collection's own FAISS list, lower =
+  better. Absent for a FAISS-only collection searched alone.
+- ``bm25``: place and negated BM25 score in the collection's own list, lower =
+  better.
+- ``rrf``: fused score, higher = better. After a common pass the place is the one
+  in the common list, and only the hits that were kept have it.
+- ``ce``: the cross-encoder's score, higher = better, for every hit it read. After
+  a common pass the place is the one in the common list.
+- ``final``: place within the collection after the title boost, and the score
+  handed to the results, lower = better.
+- ``titleBoost``: ``applied`` and ``delta`` instead, only where a boost was given.
 """
 
 import time

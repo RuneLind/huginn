@@ -22,17 +22,18 @@ def rank_as_one(lists):
 
     ``lists`` is ``{collection: {"faiss": rows, "bm25": rows}}``, a row being
     ``(chunk_id, place, score)`` with the place in the collection's own list and
-    a lower score for a better hit; either list may be missing. Returns
+    a lower score for a better hit; either list may be missing. The collection's
+    name decides a tie, never the order of ``lists``. Returns
     ``[((collection, chunk_id), fused_score)]``, best first, higher = better.
     """
     def rows(kind):
         return [((name, chunk_id), place, score)
                 for name, found in lists.items() for chunk_id, place, score in found.get(kind, ())]
 
-    by_distance = sorted(rows("faiss"), key=lambda row: row[2])
+    by_distance = sorted(rows("faiss"), key=lambda row: (row[2], row[0][0]))
     # By turns: a word weighs differently in each collection, so BM25 scores
     # only decide between hits with the same place.
-    by_turns = sorted(rows("bm25"), key=lambda row: row[1:])
+    by_turns = sorted(rows("bm25"), key=lambda row: (row[1], row[2], row[0][0]))
 
     fused = {}
     for ranked in (by_distance, by_turns):

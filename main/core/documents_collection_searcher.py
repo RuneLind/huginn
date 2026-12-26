@@ -290,7 +290,8 @@ class DocumentCollectionSearcher:
         Note that a privacy-aliased collection is searched with the *de-aliased*
         query (``main/privacy/query_privacy.py``), so both inputs to this
         decision — the word count and what langdetect sees — can differ from the
-        typed query's, and therefore between collections in one mixed request.
+        typed query's. In a search over several collections one skip is enough
+        for all: they are scored together or not at all (``pooled_search``).
 
         The log line carries a shape, never the text: a query is the one piece
         of a request most likely to hold a typed real name.

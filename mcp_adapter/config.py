@@ -23,7 +23,7 @@ KNOWLEDGE_DESCRIPTION = os.environ.get("KNOWLEDGE_DESCRIPTION", "")
 
 # Only enable when an orchestrator (e.g. Muninn) is wired to strip the trace
 # block (or pointer URL) before the LLM sees it — otherwise the full trace
-# lands in model context. See docs/search-tracing-plan.md.
+# lands in model context. main/core/search_trace.py describes the trace.
 TRACE_DEFAULT = any_trace_enabled()
 
 

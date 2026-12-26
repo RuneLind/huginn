@@ -83,7 +83,9 @@ and after scoring (`fetch_candidates`, `finish`); don't give either its own copy
 `search_as_one` ranks the hits of all collections as one list, keeps as many as
 a single collection would score, and scores them in one pass. The scores of the
 results then compare across collections, which is what lets
-`shape_search_results` merge by score. It rests on three things:
+`shape_search_results` merge by score. The collection's name decides a tie, so
+the answer does not depend on the order the collections were loaded in. It rests
+on four things:
 
 - **One embedder.** FAISS hits are ordered by distance over all collections.
   Distances compare only because `KnowledgeStore` gives every collection the
@@ -98,6 +100,10 @@ results then compare across collections, which is what lets
   between -1 and 0, so a list with both would be sorted by which kind a hit has.
   When any collection would skip scoring (no reranker, the caller opted out, an
   English query), nothing is scored. Never merge scored and unscored hits.
+- **One cross-encoder.** `search_as_one` scores everything with the first
+  searcher's reranker. `KnowledgeStore` gives every collection the same
+  `shared_reranker`. A collection with a model of its own must not join the
+  common list.
 
 The title boost scales with the spread of the scores, so it gets the spread of
 the common list, the same for every collection; when that list has a single hit

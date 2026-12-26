@@ -14,7 +14,8 @@ Environment:
     KNOWLEDGE_DESCRIPTION   Human-readable description of what this knowledge base contains
     HUGINN_TRACE_DEFAULT    "1"/"true"/"yes" to embed a per-search trace in tool results.
                             Only enable when an orchestrator (e.g. Muninn) strips the trace
-                            block before the LLM sees it. See docs/search-tracing-plan.md.
+                            block before the LLM sees it. main/core/search_trace.py
+                            describes the trace.
     HUGINN_TRACE_POINTER    "1"/"true"/"yes" to emit a `huginn-trace-url: <url>` pointer
                             line instead of inlining the full trace JSON. The orchestrator
                             fetches the trace via that URL (TTL ~5 min on the server side).

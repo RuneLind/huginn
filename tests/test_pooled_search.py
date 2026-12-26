@@ -6,12 +6,15 @@ indexes (``tests/search_fakes.py``).
 
 With ``CHUNKS`` = 6 one collection keeps 9 hits and scores 13.
 """
+import json
 import logging
+from itertools import permutations
+from types import SimpleNamespace
 
 import pytest
 
 from main.core import documents_collection_searcher as searcher_module
-from main.core import search_policy
+from main.core import pooled_search, search_policy
 from main.core.search_pipeline import run_search_request, search_and_shape
 from main.core.search_trace import NullCollectionTrace, create_trace
 from main.graph.graph_search_augmenter import GraphSearchAugmenter
@@ -104,6 +107,52 @@ class TestOneOrder:
         })
         assert ranked == [(("notes", 1), pytest.approx(2 / 60)),
                           (("articles", 1), pytest.approx(2 / 61))]
+
+    @pytest.mark.parametrize("kind, order", [
+        ("faiss", [("articles", 2), ("articles", 1), ("notes", 2), ("notes", 1)]),
+        ("bm25", [("articles", 2), ("notes", 2), ("articles", 1), ("notes", 1)]),
+    ])
+    def test_the_name_decides_between_equal_hits(self, kind, order):
+        """Inside a collection its own order stays: 2 before 1."""
+        rows = [(2, 0, 0.5), (1, 1, 0.5)]
+        for names in permutations(("articles", "notes")):
+            ranked = self._rank({name: {kind: rows} for name in names})
+            assert [hit for hit, _ in ranked] == order
+
+
+class TestLoadOrder:
+
+    IDENTICAL = dict.fromkeys(("articles", "notes", "wiki"), dict(distance=0.1, bm25=3.0))
+    # Nearest in one and best by words in another: fused scores are equal too.
+    DIFFERENT = {"articles": dict(distance=0.2, bm25=9.0), "notes": dict(distance=0.1, bm25=3.0),
+                 "wiki": dict(distance=0.3)}
+
+    @pytest.mark.parametrize("skip_reranker", [True, False])
+    @pytest.mark.parametrize("rows", [IDENTICAL, DIFFERENT])
+    def test_the_answer_is_the_same_for_every_load_order(self, rows, skip_reranker):
+        reranker = make_reranker(lambda text: 0.9)
+        answers = [_shape({name: make_collection(name, _rows(1, 20, **rows[name]), reranker=reranker)
+                           for name in names}, skip_reranker=skip_reranker)[0]
+                   for names in permutations(rows)]
+        assert len(answers[0]) == KEPT
+        assert answers == [answers[0]] * 6
+
+
+class TestOptions:
+
+    def test_text_and_document_limit_reach_every_collection(self):
+        results, _, _ = _shape({n: make_collection(n, _rows(1, 3, distance=0.1, bm25=1.0))
+                                for n in ("articles", "notes")}, documents=1)
+        assert [(r["id"], [c["content"] for c in r["matchedChunks"]]) for r in results] == [
+            ("page-1", ["articles 1"]), ("page-1", ["notes 1"])]
+
+    def test_a_document_is_read_again_in_the_next_search(self):
+        searchers = {n: make_collection(n, _rows(1, 1, distance=0.1)) for n in ("articles", "notes")}
+        _shape(searchers)
+        searchers["notes"].persister.files["notes/documents/page-1.json"] = json.dumps(
+            {"text": "new", "chunks": [{"indexedData": "new"}]})
+        results, _, _ = _shape(searchers)
+        assert [r["matchedChunks"][0]["content"] for r in results] == ["articles 1", "new"]
 
 
 class TestUnscoredOrder:
@@ -218,10 +267,11 @@ class TestNothingScored:
     def test_one_reason_is_enough(self, reason, query, skip, with_model):
         reranker = make_reranker(lambda text: 0.9)
         trace = create_trace(True)
+        # The one without a model first: the next, with the same text, must not hide it.
         response = _run({
-            "notes": make_collection("notes", _rows(1, 20, distance=0.1, bm25=1.0), reranker=reranker),
-            "articles": make_collection("articles", _rows(1, 20, distance=0.2, bm25=2.0),
-                                        reranker=reranker if with_model else None),
+            "notes": make_collection("notes", _rows(1, 20, distance=0.1, bm25=1.0),
+                                     reranker=reranker if with_model else None),
+            "articles": make_collection("articles", _rows(1, 20, distance=0.2, bm25=2.0), reranker=reranker),
         }, query, skip_reranker=skip, trace=trace)
         assert scored_pairs(reranker) == []
         assert response["reranked"] is False
@@ -460,6 +510,30 @@ class TestTrace:
         stages = [c["stages"] for coll in trace.to_dict()["collections"] for c in coll["candidates"]]
         assert sorted(s["ce"]["rank"] for s in stages if "ce" in s) == list(range(SCORED))
         assert sum("final" in s for s in stages) == KEPT
+
+    def test_a_collection_records_its_own_time(self, monkeypatch):
+        """A clock that moves only in the index (500 ms) and when a file is read (250 ms)."""
+        now = [0.0]
+
+        def takes(seconds, call):
+            def timed(*args, **kwargs):
+                now[0] += seconds
+                return call(*args, **kwargs)
+            return timed
+
+        searchers = {n: make_collection(n, _rows(1, files, distance=0.1, bm25=1.0),
+                                        reranker=make_reranker(lambda text: 0.9))
+                     for n, files in (("articles", 1), ("notes", 2))}
+        for searcher in searchers.values():
+            searcher.indexer.search = takes(0.5, searcher.indexer.search)
+            searcher.persister.read_text_file = takes(0.25, searcher.persister.read_text_file)
+        for module in (searcher_module, pooled_search):
+            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+        trace = create_trace(True)
+        _shape(searchers, trace=trace)
+        assert [(t["indexFetch"], t["chunkLoad"], t["total"])
+                for t in (coll["timingsMs"] for coll in trace.to_dict()["collections"])] == [
+            (500, 250, 750), (500, 500, 1000)]
 
     def test_a_disabled_trace_records_nothing(self, monkeypatch):
         def refuse(*args, **kwargs):
