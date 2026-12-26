@@ -149,9 +149,11 @@ class TestLoadOrder:
 
 class TestOptions:
 
-    def test_text_and_document_limit_reach_every_collection(self):
-        results, _, _ = _shape({n: make_collection(n, _rows(1, 3, distance=0.1, bm25=1.0))
-                                for n in ("articles", "notes")}, documents=1)
+    @pytest.mark.parametrize("skip_reranker", [True, False])
+    def test_text_and_document_limit_reach_every_collection(self, skip_reranker):
+        reranker = make_reranker(lambda text: 0.9)
+        results, _, _ = _shape({n: make_collection(n, _rows(1, 3, distance=0.1, bm25=1.0), reranker=reranker)
+                                for n in ("articles", "notes")}, documents=1, skip_reranker=skip_reranker)
         assert [(r["id"], [c["content"] for c in r["matchedChunks"]]) for r in results] == [
             ("page-1", ["articles 1"]), ("page-1", ["notes 1"])]
 
@@ -177,14 +179,14 @@ class TestUnscoredOrder:
         assert _ids(forward) == _ids(backward)
         assert _ids(forward)[0] == ("articles", "page-1")
 
-    def test_equal_scores_do_not_fall_back_to_the_load_order(self):
-        """Each is first in one list only, so the fused scores are equal."""
-        faiss_first = make_collection("notes", [(1, "a", 0.1, None)])
-        bm25_first = make_collection("articles", [(1, "c", None, 9.0)])
-        for searchers in ({"notes": faiss_first, "articles": bm25_first},
-                          {"articles": bm25_first, "notes": faiss_first}):
-            results, _, _ = _shape(searchers)
-            assert _ids(results) == [("notes", "a"), ("articles", "c")]
+    @pytest.mark.parametrize("near, by_words", [("notes", "articles"), ("articles", "notes")])
+    def test_at_equal_fused_scores_the_nearest_comes_first(self, near, by_words):
+        """Each is first in one list only. Neither the load order nor the name decides."""
+        searchers = {near: make_collection(near, [(1, "a", 0.1, None)]),
+                     by_words: make_collection(by_words, [(1, "c", None, 9.0)])}
+        for names in permutations(searchers):
+            results, _, _ = _shape({name: searchers[name] for name in names})
+            assert _ids(results) == [(near, "a"), (by_words, "c")]
 
     def test_a_collection_without_bm25_takes_part(self):
         results, _, _ = _shape({
@@ -485,14 +487,12 @@ class TestTitleBoost:
         assert guide["stages"]["titleBoost"]["delta"] == pytest.approx(-0.2)
 
     def test_a_single_hit_in_all_gets_none(self):
-        """Boosted, this weak hit would pass the noise filter."""
-        reranker = make_reranker(lambda text: 0.095)
-        response = _run({
-            "articles": make_collection("articles", [(1, "harvest-guide", 0.4, 3.0)], reranker=reranker),
-            "empty": make_collection("empty", [], reranker=reranker),
-        })
-        assert response["results"] == []
-        assert response["lowConfidence"] is True
+        trace = create_trace(True)
+        reranker = make_reranker(lambda text: 0.5)
+        _shape({"articles": make_collection("articles", [(1, "harvest-guide", 0.4, 3.0)], reranker=reranker),
+                "empty": make_collection("empty", [], reranker=reranker)}, trace=trace)
+        (candidate,) = trace.to_dict()["collections"][0]["candidates"]
+        assert "titleBoost" not in candidate["stages"]
 
     @staticmethod
     def _bees_and_a_guide(model, guide_passages=1):
@@ -506,6 +506,13 @@ class TestTitleBoost:
         response = _run(self._bees_and_a_guide({"notes 1": 0.9, "articles 1": 0.01}))
         assert _ids(response["results"]) == [("notes", "bees")]
         assert "lowConfidence" not in response
+
+    @pytest.mark.parametrize("score, lifted", [(0.09, False), (0.12, True)])
+    def test_the_noise_line_decides_what_a_title_lifts(self, score, lifted):
+        trace = create_trace(True)
+        _shape(self._bees_and_a_guide({"notes 1": 0.9, "articles 1": score}), trace=trace)
+        (guide,) = trace.to_dict()["collections"][1]["candidates"]
+        assert ("titleBoost" in guide["stages"]) is lifted
 
     def test_a_title_lifts_the_good_passage_of_a_document_only(self):
         trace = create_trace(True)
@@ -576,6 +583,11 @@ class TestWeakFlag:
         response = _run(self._searchers({"notes": 0.01, "articles": 0.02}), skip_reranker=True)
         assert response["results"]
         assert "lowConfidence" not in response
+
+
+def test_no_collection_at_all():
+    response = _run({})
+    assert (response["results"], response["reranked"]) == ([], True)
 
 
 class TestRescue:
