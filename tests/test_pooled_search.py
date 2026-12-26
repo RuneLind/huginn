@@ -5,7 +5,7 @@
 indexes (``tests/search_fakes.py``).
 
 With ``CHUNKS`` = 6 one collection keeps 9 hits and scores 13; several together
-keep 9 and score 26.
+score 26 and keep them all, or keep 9 when nothing is scored.
 """
 import json
 import logging
@@ -143,7 +143,7 @@ class TestLoadOrder:
         answers = [_shape({name: make_collection(name, _rows(1, 20, **rows[name]), reranker=reranker)
                            for name in names}, skip_reranker=skip_reranker)[0]
                    for names in permutations(rows)]
-        assert len(answers[0]) == KEPT
+        assert len(answers[0]) == (KEPT if skip_reranker else 10)  # 10 is the limit
         assert answers == [answers[0]] * 6
 
 
@@ -228,7 +228,7 @@ class TestScoredOnce:
         assert [text for _, text in calls[0]] == (
             [f"notes {n}" for n in range(1, 6)] + [f"articles {n}" for n in range(1, 14)]
             + [f"wiki {n}" for n in range(1, 9)])
-        assert sum(len(found["results"]) for _, found in per_collection) == KEPT
+        assert sum(len(found["results"]) for _, found in per_collection) == SCORED_TOGETHER
         assert all(found["reranked"] for _, found in per_collection)
 
     @staticmethod
@@ -277,6 +277,28 @@ class TestScoredOnce:
         results, per_collection, _ = _shape(searchers, skip_reranker=True)
         assert _ids(results) == [("near", f"page-{n}") for n in range(1, KEPT + 1)]
         assert sum(len(found["results"]) for _, found in per_collection) == KEPT
+
+    @staticmethod
+    def _one_long_document(reranker):
+        """Its passages take the first ``KEPT`` places by score; ``note`` and ``harvest-log`` come after."""
+        return {"long": make_collection("long", [(n, "long", 0.1, 1.0) for n in range(1, KEPT + 1)],
+                                        reranker=reranker),
+                "notes": make_collection("notes", [(50, "note", 0.2, 1.0), (60, "harvest-log", 0.3, 1.0)],
+                                         reranker=reranker)}
+
+    def test_a_good_hit_far_down_is_shown_when_the_answer_has_room(self):
+        results, _, _ = _shape(self._one_long_document(
+            make_reranker(lambda text: 0.9 - int(text.split()[1]) / 100)))
+        assert [r["id"] for r in results] == ["long", "note", "harvest-log"]
+
+    @pytest.mark.parametrize("filters, spread", [({}, 0.08), (dict(project="p"), 0.59)])
+    def test_the_spread_is_that_of_the_first_hits_only(self, filters, spread):
+        """Scores 0.89 to 0.81, then 0.4 and 0.3. With a filter all of them count."""
+        trace = create_trace(True)
+        _shape(self._one_long_document(
+            make_reranker(lambda text: 0.9 - int(text.split()[1]) / 100)), trace=trace, filters=filters)
+        stages = {c["chunkId"]: c["stages"] for c in trace.to_dict()["collections"][1]["candidates"]}
+        assert stages[60]["titleBoost"]["delta"] == pytest.approx(-spread / 2)
 
     def test_every_collection_is_asked_for_as_many_candidates_as_alone(self):
         reranker = make_reranker(lambda text: 0.9)
@@ -374,7 +396,8 @@ class TestFilter:
     @pytest.mark.parametrize("skip_reranker", [True, False])
     def test_a_near_collection_leaves_the_others_their_share(self, skip_reranker):
         """``near`` alone could fill the shares of both."""
-        reranker = make_reranker(lambda text: 0.9 if "near" in text else 0.5)
+        reranker = make_reranker(
+            lambda text: 0.9 if "near" in text else 0.5 - int(text.split()[1]) / 1000)
         results, _, _ = _shape({
             "near": make_collection("near", _rows(1, 40, distance=0.1, bm25=1.0),
                                     reranker=reranker, metadata={"project": "a"}),
@@ -384,18 +407,56 @@ class TestFilter:
         assert _ids(results) == [("far", f"page-{n}") for n in range(1, KEPT + 1)]
         assert [len(pairs) for pairs in scored_pairs(reranker)] == ([] if skip_reranker else [2 * SCORED])
 
+    @staticmethod
+    def _near_and_mixed(count, reranker):
+        """``far`` finds project b by distance and project a by words; ``near`` is before both."""
+        return {
+            "near": make_collection("near", _rows(1, 60, distance=0.1, bm25=9.0),
+                                    reranker=reranker, metadata={"project": "a"}),
+            "far": make_collection(
+                "far", _rows(1, count, distance=0.5, title="b")
+                + [(100 + n, f"a-{n}", None, 9.0 - n / 1000) for n in range(1, count + 1)],
+                reranker=reranker, metadata=lambda title: {"project": title[0]})}
+
+    @pytest.mark.parametrize("skip_reranker", [True, False])
+    def test_a_near_collection_does_not_change_which_hits_a_far_one_keeps(self, skip_reranker):
+        reranker = make_reranker(lambda text: 0.9 - int(text.split()[1]) / 1000)
+        searchers = self._near_and_mixed(40, reranker)
+        options = dict(filters=dict(project="b"), limit=3, skip_reranker=skip_reranker)
+        alone, _, _ = _shape({"far": searchers["far"]}, **options)
+        together, _, _ = _shape(searchers, **options)
+        assert _ids(together) == _ids(alone) == [("far", f"b-{n}") for n in (1, 2, 3)]
+
+    @pytest.mark.parametrize("skip_reranker", [True, False])
+    def test_no_document_is_cut_before_the_filter(self, skip_reranker):
+        """Few enough passages that none is cut; the filtered documents are the last of ``far``."""
+        reranker = make_reranker(lambda text: 0.5 if int(text.split()[1]) > 100 else 0.4)
+        results, _, _ = _shape(self._near_and_mixed(4, reranker), filters=dict(project="b"),
+                               documents=3, skip_reranker=skip_reranker)
+        assert _ids(results) == [("far", f"b-{n}") for n in range(1, 5)]
+
+    def test_equal_scores_are_cut_as_in_that_collection_alone(self):
+        reranker = make_reranker(lambda text: 0.5)
+        searchers = self._near_and_mixed(40, reranker)
+        _, alone, _ = _shape({"far": searchers["far"]})
+        _, together, _ = _shape(searchers, filters=dict(project="b"))
+        kept = [{d["id"] for d in dict(found)["far"]["results"]} for found in (alone, together)]
+        assert len(kept[0]) == KEPT
+        assert kept[0] == kept[1]
+
     def test_an_empty_filter_is_no_filter(self):
         reranker = make_reranker(lambda text: 0.9)
         _shape({n: make_collection(n, _rows(1, 20, distance=0.1, bm25=1.0), reranker=reranker)
                 for n in ("notes", "articles")}, filters=dict(project=None, git_branch=None, tags=None))
         assert len(scored_pairs(reranker)[0]) == SCORED_TOGETHER
 
-    def test_the_places_in_the_trace_count_the_hits_it_kept(self):
+    def test_the_places_in_the_trace_are_those_in_the_common_list(self):
+        """The 27 passages ``near`` found come before the first one of ``far``."""
         trace = create_trace(True)
         _shape({"near": make_collection("near", _rows(1, 40, distance=0.1, bm25=1.0)),
                 "far": make_collection("far", _rows(1, 40, distance=0.8))},
                filters=dict(project="p"), trace=trace)
-        assert _places(trace, "rrf") == {"near": list(range(KEPT)), "far": list(range(KEPT, 2 * KEPT))}
+        assert _places(trace, "rrf") == {"near": list(range(KEPT)), "far": list(range(27, 27 + KEPT))}
 
 
 class TestTitleBoost:
@@ -416,6 +477,12 @@ class TestTitleBoost:
         assert boosts == {"soil": None, "bees": None,
                           "harvest-log": pytest.approx(-0.3), "harvest-guide": pytest.approx(-0.3)}
         assert [r["id"] for r in results] == ["soil", "harvest-log", "harvest-guide", "bees"]
+
+    def test_two_hits_in_all_are_enough(self):
+        trace = create_trace(True)
+        _shape(self._bees_and_a_guide({"notes 1": 0.9, "articles 1": 0.5}), trace=trace)
+        (guide,) = trace.to_dict()["collections"][1]["candidates"]
+        assert guide["stages"]["titleBoost"]["delta"] == pytest.approx(-0.2)
 
     def test_a_single_hit_in_all_gets_none(self):
         """Boosted, this weak hit would pass the noise filter."""
@@ -630,7 +697,7 @@ class TestTrace:
                 for n in ("notes", "articles")}, trace=trace)
         stages = [c["stages"] for coll in trace.to_dict()["collections"] for c in coll["candidates"]]
         assert sorted(s["ce"]["rank"] for s in stages if "ce" in s) == list(range(SCORED_TOGETHER))
-        assert sum("final" in s for s in stages) == KEPT
+        assert sum("final" in s for s in stages) == SCORED_TOGETHER
 
     def test_a_collection_records_its_own_time(self, monkeypatch):
         """A clock that moves only in the index (500 ms) and when a file is read (250 ms)."""

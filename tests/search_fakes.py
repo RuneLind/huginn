@@ -47,7 +47,8 @@ def make_collection(name, hits, *, reranker=None, cls=DocumentCollectionSearcher
     Rows with the same title are chunks of one document. A ``None`` distance or
     BM25 score keeps the row out of that index; when no row has a BM25 score the
     collection has no BM25 index at all. The passage of a chunk is
-    ``"<name> <chunk_id>"``. Every chunk gets the same ``metadata``, if any.
+    ``"<name> <chunk_id>"``. Every chunk gets the same ``metadata``, if any, or
+    what ``metadata(title)`` gives.
     """
     mapping, documents = {}, {}
     for chunk_id, title, _, _ in hits:
@@ -59,8 +60,9 @@ def make_collection(name, hits, *, reranker=None, cls=DocumentCollectionSearcher
             "documentPath": path,
             "chunkNumber": len(document["chunks"]),
         }
+        own = metadata(title) if callable(metadata) else metadata
         document["chunks"].append({"indexedData": f"{name} {chunk_id}",
-                                   **({"metadata": metadata} if metadata else {})})
+                                   **({"metadata": own} if own else {})})
     files = {path: json.dumps(document) for path, document in documents.items()}
     files[f"{name}/indexes/index_document_mapping.json"] = json.dumps(mapping)
 

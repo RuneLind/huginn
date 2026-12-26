@@ -48,8 +48,8 @@ of the answer (noise, a duplicate, a filter, the limit). Each stage has ``rank``
   better.
 - ``rrf``: fused score, higher = better. After a common pass the place is the one
   in the common list, and only the hits that were kept have it. The first 3 of
-  each collection are scored wherever they are, so their places can be far behind
-  the others. With a metadata filter the place counts only the kept hits.
+  each collection are scored wherever they are, and with a metadata filter each
+  collection keeps its own, so places can be far behind the others.
 - ``ce``: the cross-encoder's score, higher = better, for every hit it read. After
   a common pass the place is the one in the common list.
 - ``final``: place within the collection after the title boost, and the score

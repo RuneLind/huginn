@@ -52,7 +52,8 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
     """Search ``{collection: searcher}``, each with its own ``texts[collection]``.
 
     ``filtered``: a metadata filter runs on the results afterwards, so every
-    collection keeps as many hits of its own as in a search alone.
+    collection keeps the hits it would keep in a search alone, and only their
+    order is common. No document is cut either: the caller cuts after the filter.
     ``result_options`` go to ``DocumentCollectionSearcher.finish``.
 
     Returns ``[(collection, response)]`` with the responses of
@@ -73,9 +74,13 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
     one_pool = scored and not filtered
     if one_pool:
         ranked = _to_score(everything, POOL_FACTOR * fetch_k, found)
+    elif filtered:
+        handed_on = {hit for name in found for hit in _own_hits(name, found)}
+        ranked = [(hit, score) for hit, score in everything if hit in handed_on]
+        result_options["max_number_of_documents"] = None
     else:
-        ranked = _best(everything, fetch_k, of_each=filtered)
-    _record_places("rrf", ranked if filtered else everything, found, only=dict(ranked))
+        ranked = everything[:fetch_k]
+    _record_places("rrf", everything, found, only=dict(ranked))
     rank_ms = delta_ms(t_index, time.monotonic())
 
     rerank_ms = scored_count = 0
@@ -84,14 +89,19 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
         t_pairs = time.monotonic()
         scores = next(iter(searchers.values())).reranker.score(pairs)
         rerank_ms, scored_count = delta_ms(t_pairs, time.monotonic()), len(pairs)
-        ranked = sorted(((hit, float(score)) for (hit, _), score in zip(ranked, scores)),
+        scored_hits = [hit for hit, _ in ranked]
+        ranked = sorted(((hit, float(score)) for hit, score in zip(scored_hits, scores)),
                         key=lambda item: item[1], reverse=True)
         _record_places("ce", ranked, found)
-        ranked = _best(ranked, keep, of_each=filtered)
+        if filtered:
+            kept = _kept_alone(scored_hits, scores, keep, found)
+            ranked = [(hit, score) for hit, score in ranked if hit in kept]
 
     # Lower = better from here on, as in every searcher.
-    # A single hit in all has no spread, and gets no title boost.
-    score_range = score_spread(-ranked[0][1], -ranked[-1][1]) if len(ranked) > 1 else None
+    # Without a filter every scored hit goes on, but only the first ``keep`` count
+    # for the spread. A single hit in all has no spread, and gets no title boost.
+    first = ranked if filtered else ranked[:keep]
+    score_range = score_spread(-first[0][1], -first[-1][1]) if len(first) > 1 else None
     # The collection with the best hit first: results with equal scores then do
     # not depend on the order the collections were loaded in.
     hits = {}
@@ -130,8 +140,7 @@ def _to_score(everything, count, found):
     Distances favour passages in the language of the query, so the best hits of a
     collection in another language can be far down the common list.
     """
-    chosen = {(name, int(chunk_id)) for name, candidates in found.items()
-              for chunk_id in candidates.indexes[0][:FIRST_OF_EACH] if chunk_id >= 0}
+    chosen = {hit for name in found for hit in _own_hits(name, found)[:FIRST_OF_EACH]}
     for hit, _ in everything:
         if len(chosen) >= count:
             break
@@ -139,16 +148,24 @@ def _to_score(everything, count, found):
     return [(hit, score) for hit, score in everything if hit in chosen]
 
 
-def _best(ranked, count, of_each):
-    """The first ``count`` hits, or the first ``count`` of each collection, in the same order."""
-    if not of_each:
-        return ranked[:count]
-    kept, taken = [], {}
-    for hit, score in ranked:
-        name = hit[0]
-        taken[name] = taken.get(name, 0) + 1
-        if taken[name] <= count:
-            kept.append((hit, score))
+def _own_hits(name, found):
+    """The hits the collection's own index handed on, in its own order."""
+    return [(name, int(chunk_id)) for chunk_id in found[name].indexes[0] if chunk_id >= 0]
+
+
+def _kept_alone(hits, scores, keep, found):
+    """The first ``keep`` hits of each collection by score.
+
+    Sorted as in ``CrossEncoderReranker.rerank``, so that equal scores are cut
+    as in a search of that collection alone.
+    """
+    place = {hit: i for i, hit in enumerate(hits)}
+    kept = set()
+    for name in found:
+        own = _own_hits(name, found)
+        if own:
+            order = np.argsort(np.asarray(scores)[[place[hit] for hit in own]])[::-1]
+            kept.update(own[i] for i in order[:keep])
     return kept
 
 

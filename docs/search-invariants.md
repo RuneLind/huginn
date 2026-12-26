@@ -121,8 +121,9 @@ here, and the noise filter judges a document by its best passage before the
 boost. A search in one collection, or with a metadata filter, boosts such a
 passage too.
 
-A metadata filter runs after the ranking. With one, the common list is not cut
-as a whole: each collection keeps its own first hits, as many as in a search
-alone, before scoring and again after it, in the common order. Otherwise a
-collection near the query could push out the one that holds the filtered
-documents. Scoring then costs as much as searching each collection alone.
+A metadata filter runs after the ranking. With one, each collection keeps the
+hits it would keep in a search alone, before scoring and again after it, and the
+common list only decides their order. Otherwise a collection near the query could
+push out the one that holds the filtered documents. For the same reason no
+document is cut before the filter has run. Scoring then costs as much as
+searching each collection alone.

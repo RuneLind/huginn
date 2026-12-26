@@ -25,7 +25,8 @@ def candidate_counts(max_number_of_chunks, scored):
     """``(keep, fetch)``: how many hits a search keeps, and how many it asks the index for.
 
     More than asked for, because duplicates and the noise filter take some away;
-    more still when the reranker decides which of them stay.
+    more still when the reranker decides which of them stay. A scored search of
+    several collections without a filter keeps all it scored (``pooled_search``).
     """
     keep = max_number_of_chunks + max(3, max_number_of_chunks // 3)
     return keep, int(keep * 1.5) if scored else keep
