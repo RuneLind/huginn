@@ -32,7 +32,10 @@ Don't "fix" the cap.
 An answer over several collections is scored as a whole or not at all (number
 6), so `reranked` has one value for all of its results. `lowConfidence` also
 speaks of the whole answer: a scored answer in which every hit is weak. One
-collection with only weak hits beside a good one does not set it.
+collection with only weak hits beside a good one does not set it. When the
+corrective rescue searches a second time, the flag goes away if that search was
+scored and found better than weak hits; if it found nothing, only weak hits, or
+was not scored, the flag stays.
 
 ## 3. Confidence thresholds have one source of truth
 
@@ -97,6 +100,10 @@ results then compare across collections, which is what lets
   English query), nothing is scored. Never merge scored and unscored hits.
 
 The title boost scales with the spread of the scores, so it gets the spread of
-the common list, the same for every collection. A metadata filter runs after
-the ranking; with one, every collection adds a full share to the common list,
-and scoring costs as much as searching each collection alone.
+the common list, the same for every collection; when that list has a single hit
+there is no spread and no boost, as in one collection. A metadata filter runs
+after the ranking. With one, the common list is not cut as a whole: each
+collection keeps its own first hits, as many as in a search alone, before
+scoring and again after it, in the common order. Otherwise a collection near the
+query could push out the one that holds the filtered documents. Scoring then
+costs as much as searching each collection alone.

@@ -41,13 +41,13 @@ class _FakeFiles:
         return self.files[path]
 
 
-def make_collection(name, hits, *, reranker=None, cls=DocumentCollectionSearcher):
+def make_collection(name, hits, *, reranker=None, cls=DocumentCollectionSearcher, metadata=None):
     """A searcher over ``hits``: rows of ``(chunk_id, title, distance, bm25)``.
 
     Rows with the same title are chunks of one document. A ``None`` distance or
     BM25 score keeps the row out of that index; when no row has a BM25 score the
     collection has no BM25 index at all. The passage of a chunk is
-    ``"<name> <chunk_id>"``.
+    ``"<name> <chunk_id>"``. Every chunk gets the same ``metadata``, if any.
     """
     mapping, documents = {}, {}
     for chunk_id, title, _, _ in hits:
@@ -59,7 +59,8 @@ def make_collection(name, hits, *, reranker=None, cls=DocumentCollectionSearcher
             "documentPath": path,
             "chunkNumber": len(document["chunks"]),
         }
-        document["chunks"].append({"indexedData": f"{name} {chunk_id}"})
+        document["chunks"].append({"indexedData": f"{name} {chunk_id}",
+                                   **({"metadata": metadata} if metadata else {})})
     files = {path: json.dumps(document) for path, document in documents.items()}
     files[f"{name}/indexes/index_document_mapping.json"] = json.dumps(mapping)
 

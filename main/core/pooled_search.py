@@ -46,7 +46,7 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
     """Search ``{collection: searcher}``, each with its own ``texts[collection]``.
 
     ``filtered``: a metadata filter runs on the results afterwards, so every
-    collection adds a full share of hits to the common list.
+    collection keeps as many hits of its own as in a search alone.
     ``result_options`` go to ``DocumentCollectionSearcher.finish``.
 
     Returns ``[(collection, response)]`` with the responses of
@@ -59,13 +59,12 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
         trace.set_reranker_skipped(True, reason=skip_reason)
 
     keep, fetch_k = candidate_counts(max_number_of_chunks, scored)
-    shares = len(searchers) if filtered else 1
     found = {name: searcher.fetch_candidates(texts[name], fetch_k, trace, for_pool=True)
              for name, searcher in searchers.items()}
     t_index = time.monotonic()
 
     everything = rank_as_one({name: candidates.breakdown for name, candidates in found.items()})
-    ranked = everything[:fetch_k * shares]
+    ranked = _best(everything, fetch_k, of_each=filtered)
     _record_places("rrf", ranked, found)
     rank_ms = delta_ms(t_index, time.monotonic())
 
@@ -78,10 +77,11 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
         ranked = sorted(((hit, float(score)) for (hit, _), score in zip(ranked, scores)),
                         key=lambda item: item[1], reverse=True)
         _record_places("ce", ranked, found)
-        ranked = ranked[:keep * shares]
+        ranked = _best(ranked, keep, of_each=filtered)
 
     # Lower = better from here on, as in every searcher.
-    score_range = score_spread(-ranked[0][1], -ranked[-1][1]) if ranked else None
+    # A single hit in all has no spread, and gets no title boost.
+    score_range = score_spread(-ranked[0][1], -ranked[-1][1]) if len(ranked) > 1 else None
     # The collection with the best hit first: results with equal scores then do
     # not depend on the order the collections were loaded in.
     hits = {}
@@ -111,6 +111,19 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
         delta_ms(t_start, t_index), rank_ms, rerank_ms, delta_ms(t_start, time.monotonic()),
     )
     return per_collection
+
+
+def _best(ranked, count, of_each):
+    """The first ``count`` hits, or the first ``count`` of each collection, in the same order."""
+    if not of_each:
+        return ranked[:count]
+    kept, taken = [], {}
+    for hit, score in ranked:
+        name = hit[0]
+        taken[name] = taken.get(name, 0) + 1
+        if taken[name] <= count:
+            kept.append((hit, score))
+    return kept
 
 
 def _skip_reason(searchers, texts, skip_reranker):

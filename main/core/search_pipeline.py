@@ -117,6 +117,10 @@ def search_and_shape(
     return results, per_collection, low_confidence
 
 
+def _all_reranked(per_collection):
+    return all(found.get("reranked", True) for _, found in per_collection)
+
+
 def run_search_request(
     target_searchers,
     *,
@@ -143,7 +147,8 @@ def run_search_request(
     computation, the corrective-rescue rerun closure, the ``run_corrective_search``
     call, and the ``graph_answer`` / ``lowConfidence`` merge onto the response.
     ``lowConfidence`` speaks of the whole answer: it is set when every hit is
-    weak, not when one of several collections has only weak hits.
+    weak, not when one of several collections has only weak hits. A rescue that
+    was scored and found better than weak hits takes it away.
 
     Callers keep only transport-specific glue: building ``search_kwargs`` /
     ``shape_kwargs`` from their own request params, running query augmentation
@@ -202,20 +207,17 @@ def run_search_request(
     # response non-reranked (the honest form — see docs/search-invariants.md).
     # The pre-extraction MCP path checked only the first collection; identical
     # while MCP tools wrap a single searcher, and safer if that ever changes.
-    reranked = (
-        all(sr.get("reranked", True) for _, sr in per_collection)
-        if per_collection
-        else True
-    )
+    reranked = _all_reranked(per_collection)
 
     def rerun_search_fn(rescue_query: str):
+        nonlocal low_confidence
         # The rescue query is built from the retry hints, which are derived from
         # the de-aliased text — so it is in alias space with no typed twin to
         # carry over, and an out-of-scope collection would be searched for a
         # token its index has never held. Map it back through the alias map's
         # own names; None when nothing is armed, which is the old behaviour.
         rescue_twin = name_space_twin(rescue_query, shared_registry)
-        rescue_results, _, _ = search_and_shape(
+        rescue_results, rescue_per_collection, rescue_weak = search_and_shape(
             target_searchers,
             rescue_query,
             augmenter=augmenter,
@@ -228,6 +230,9 @@ def run_search_request(
             unaliased_query=rescue_twin,
             unaliased_title_boost_query=rescue_twin,
         )
+        # An unscored rescue is never flagged weak, but nothing says it is good.
+        if rescue_results and not rescue_weak and _all_reranked(rescue_per_collection):
+            low_confidence = False
         return rescue_results
 
     results, response = run_corrective_search(

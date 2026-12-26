@@ -11,6 +11,7 @@ import logging
 import pytest
 
 from main.core import documents_collection_searcher as searcher_module
+from main.core import search_policy
 from main.core.search_pipeline import run_search_request, search_and_shape
 from main.core.search_trace import NullCollectionTrace, create_trace
 from main.graph.graph_search_augmenter import GraphSearchAugmenter
@@ -257,9 +258,24 @@ class TestFilter:
                      for n in ("notes", "articles", "wiki")}
         _, per_collection, _ = _shape(searchers, filters=filters)
         (pairs,) = scored_pairs(reranker)
-        assert len(pairs) == 3 * SCORED
+        # In the common order: every collection's first, then every second.
+        assert [text.split()[1] for _, text in pairs] == [
+            str(n) for n in range(1, SCORED + 1) for _ in searchers]
         # Cutting back to one collection's share here would starve the filter.
         assert sum(len(found["results"]) for _, found in per_collection) == 3 * KEPT
+
+    @pytest.mark.parametrize("skip_reranker", [True, False])
+    def test_a_near_collection_leaves_the_others_their_share(self, skip_reranker):
+        """``near`` alone could fill the shares of both."""
+        reranker = make_reranker(lambda text: 0.9 if "near" in text else 0.5)
+        results, _, _ = _shape({
+            "near": make_collection("near", _rows(1, 40, distance=0.1, bm25=1.0),
+                                    reranker=reranker, metadata={"project": "a"}),
+            "far": make_collection("far", _rows(1, 40, distance=0.8),
+                                   reranker=reranker, metadata={"project": "b"}),
+        }, filters=dict(project="b"), skip_reranker=skip_reranker)
+        assert _ids(results) == [("far", f"page-{n}") for n in range(1, KEPT + 1)]
+        assert [len(pairs) for pairs in scored_pairs(reranker)] == ([] if skip_reranker else [2 * SCORED])
 
     def test_an_empty_filter_is_no_filter(self):
         reranker = make_reranker(lambda text: 0.9)
@@ -287,6 +303,15 @@ class TestTitleBoost:
                           "harvest-log": pytest.approx(-0.3), "harvest-guide": pytest.approx(-0.3)}
         assert [r["id"] for r in results] == ["soil", "harvest-log", "harvest-guide", "bees"]
 
+    def test_a_single_hit_in_all_gets_none(self):
+        """Boosted, this weak hit would pass the noise filter."""
+        reranker = make_reranker(lambda text: 0.095)
+        response = _run({
+            "articles": make_collection("articles", [(1, "harvest-guide", 0.4, 3.0)], reranker=reranker),
+            "empty": make_collection("empty", [], reranker=reranker),
+        })
+        assert response["results"] == []
+        assert response["lowConfidence"] is True
 
     def test_a_single_hit_in_a_search_of_one_collection_gets_none(self):
         trace = create_trace(True)
@@ -338,6 +363,52 @@ class TestRescue:
         assert [len(pairs) for pairs in calls] == [SCORED, SCORED]
         assert {query for query, _ in calls[1]} == {rescue_query}
         assert len(trace.to_dict()["pools"]) == 2
+
+    @staticmethod
+    def _rescued(names, second_score, query="garden harvest (north)"):
+        """The first search scores 0.01, the second (without the parenthesis) ``second_score``."""
+        reranker = make_reranker(None)
+        reranker.model.predict.side_effect = lambda pairs, **_: [
+            0.01 if "(" in asked else second_score for asked, _ in pairs]
+        searchers = {n: make_collection(n, _rows(1, 2, distance=0.1, bm25=1.0), reranker=reranker)
+                     for n in names}
+        if second_score is None:
+            for searcher in searchers.values():
+                full, empty = searcher.indexer.search, make_collection("empty", []).indexer.search
+                searcher.indexer.search = lambda text, *args, full=full, empty=empty, **kwargs: (
+                    full if "(" in text else empty)(text, *args, **kwargs)
+        response = _run(searchers, query, corrective="auto")
+        assert response["corrective"]["rescueFired"]
+        return response
+
+    ONE_AND_SEVERAL = pytest.mark.parametrize("names", [("notes",), ("notes", "articles")])
+
+    @ONE_AND_SEVERAL
+    def test_good_hits_in_the_second_search_take_the_weak_flag_away(self, names):
+        response = self._rescued(names, 0.9)
+        assert {r["confidenceBand"] for r in response["results"]} == {"high"}
+        assert "lowConfidence" not in response
+
+    @ONE_AND_SEVERAL
+    def test_a_second_search_without_hits_leaves_the_weak_flag(self, names):
+        response = self._rescued(names, None)
+        assert response["results"] == []
+        assert response["lowConfidence"] is True
+
+    @ONE_AND_SEVERAL
+    def test_a_second_search_with_weak_hits_leaves_the_weak_flag(self, names, monkeypatch):
+        """With a looser noise filter, so that weak hits stay in the answer."""
+        monkeypatch.setattr(search_policy, "NOISE_THRESHOLD", 0.0)
+        response = self._rescued(names, 0.05)
+        assert response["results"]
+        assert response["lowConfidence"] is True
+
+    @ONE_AND_SEVERAL
+    def test_an_unscored_second_search_leaves_the_weak_flag(self, names, monkeypatch):
+        monkeypatch.setattr(searcher_module, "detect", lambda text: "no" if "(" in text else "en")
+        response = self._rescued(names, 0.9, "plan for the garden (north)")
+        assert response["results"]
+        assert response["lowConfidence"] is True
 
 
 class TestTrace:
