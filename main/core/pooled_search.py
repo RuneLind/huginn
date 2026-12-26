@@ -27,9 +27,10 @@ def rank_as_one(lists):
 
     ``lists`` is ``{collection: {"faiss": rows, "bm25": rows}}``, a row being
     ``(chunk_id, place, score)`` with the place in the collection's own list and
-    a lower score for a better hit; either list may be missing. The collection's
-    name decides a tie, never the order of ``lists``. Returns
+    a lower score for a better hit; either list may be missing. Returns
     ``[((collection, chunk_id), fused_score)]``, best first, higher = better.
+    The order of ``lists`` never decides a tie: between equal rows of one kind
+    the collection's name does, between equal fused scores the place by distance.
     """
     def rows(kind):
         return [((name, chunk_id), place, score)

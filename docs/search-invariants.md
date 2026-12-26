@@ -90,9 +90,10 @@ such share: it keeps the first of the common list, as many as a single
 collection keeps.
 
 The scores of the results compare across collections, which is what lets
-`shape_search_results` merge by score. The collection's name decides a tie, so
-the answer does not depend on the order the collections were loaded in. It rests
-on four things:
+`shape_search_results` merge by score. The order the collections were loaded in
+never decides a tie: between equal hits in one of the two lists the collection's
+name does, between equal fused scores the place by distance, and between equal
+cross-encoder scores the place in the common list. It all rests on four things:
 
 - **One embedder.** FAISS hits are ordered by distance over all collections.
   Distances compare only because `KnowledgeStore` gives every collection the
@@ -112,14 +113,14 @@ on four things:
   `shared_reranker`. A collection with a model of its own must not join the
   common list.
 
-The title boost scales with the spread of the scores, so it gets the spread of
-the common list, the same for every collection; when that list has a single hit
-there is no spread and no boost, as in one collection. That spread can be
-wider than the spread within one collection, so a boost could lift noise over
-the line. A passage the cross-encoder scored as noise is therefore not boosted
-here, and the noise filter judges a document by its best passage before the
-boost. A search in one collection, or with a metadata filter, boosts such a
-passage too.
+The title boost scales with the spread of the scores. All collections share one:
+that of the best hits, as many as a single collection keeps, or with a metadata
+filter that of all kept hits. A single hit in all has no spread and gets no
+boost, as in one collection. The shared spread can be wider than the spread
+within one collection, so a boost could lift noise over the line. A passage the
+cross-encoder scored as noise is therefore not boosted here, and the noise
+filter judges a document by its best passage before the boost. A search in one
+collection, or with a metadata filter, boosts such a passage too.
 
 A metadata filter runs after the ranking. With one, each collection keeps the
 hits it would keep in a search alone, before scoring and again after it, and the

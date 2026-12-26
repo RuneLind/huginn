@@ -13,7 +13,8 @@ What ``to_dict`` gives (camelCase; places count from 0, times are milliseconds):
 - ``query``: ``raw`` and ``expanded`` text, ``detectedEntities``,
   ``expansionTerms``, ``graphAnswered``, and ``rerankerSkipped`` with
   ``rerankerSkipReason`` (``no_reranker``, ``caller_opted_out`` or
-  ``english_query``).
+  ``english_query``). Those two are set when any pass skipped scoring, also when
+  only the corrective rescue did.
 - ``collections``: one block per collection and pass, so a corrective rescue
   adds a second block for each. See below.
 - ``pools``: one entry per pass that ranked several collections as one list, and
@@ -22,17 +23,19 @@ What ``to_dict`` gives (camelCase; places count from 0, times are milliseconds):
   cross-encoder read (0 = not scored; without a metadata filter up to twice as
   many as for one collection, or the first 3 of each when that is more),
   ``rankMs`` and ``rerankMs`` the time.
-- ``response``: ``bestScore`` (before ``min_relevance``), ``noConfidentResults``,
+- ``response``: ``bestScore`` (the best relevance, 0 to 1, higher = better, taken
+  before ``min_relevance``), ``noConfidentResults``,
   ``retryHints``, ``droppedByMinRelevance``, ``reranked`` and ``corrective``.
 - ``totalMs`` and ``schemaVersion``. New keys do not raise the version.
 
 A block in ``collections`` has ``name``, ``indexer``, ``fetchK`` (how many hits
 the index was asked for; a hybrid index reads three times as many from each of
 its two lists), ``candidates``, ``confidence`` (``lowConfidence``,
-``bestScore``, the two thresholds and ``filteredCount``, the documents dropped as
-noise) and ``timingsMs`` (``indexFetch``, ``chunkLoad``, ``rerank``,
-``titleBoost``, ``assembly``, ``total``). After a common pass ``rerank`` is 0:
-the scoring is shared, and its time is in ``pools``, not in ``total``.
+``bestScore``, here the raw score, lower = better, the two thresholds and
+``filteredCount``, the documents dropped as noise) and ``timingsMs``
+(``indexFetch``, ``chunkLoad``, ``rerank``, ``titleBoost``, ``assembly``,
+``total``). After a common pass ``rerank`` is 0: the scoring is shared, and its
+time is in ``pools``, not in ``total``.
 
 A candidate is a passage that any stage saw: ``chunkId``, ``documentId`` and
 ``docTitle`` (set for the hits that got a ``final`` place), and ``stages``.
