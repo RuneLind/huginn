@@ -52,7 +52,15 @@ def apply_confidence_filtering(response):
     return response
 
 
-def apply_title_boost(query, scores, indexes, mapping, coll_trace=None):
+def score_spread(best, worst):
+    """The distance from the best to the worst score, never zero."""
+    spread = float(worst - best)
+    if spread < 1e-6:
+        spread = max(abs(float(best)) * 0.1, 0.01)
+    return spread
+
+
+def apply_title_boost(query, scores, indexes, mapping, coll_trace=None, score_range=None):
     """Boost scores for documents whose title matches query terms.
 
     Boost magnitude scales with the score spread so it works across
@@ -60,15 +68,18 @@ def apply_title_boost(query, scores, indexes, mapping, coll_trace=None):
 
     ``mapping`` is the searcher's index→document mapping, passed in rather
     than owned (see module docstring).
+
+    ``score_range`` is the spread to scale with when these scores are only a
+    part of the list (several collections ranked as one); by default it is
+    taken from ``scores``, and a single hit gets no boost.
     """
     query_tokens = set(re.findall(r'\w+', query.lower()))
-    if not query_tokens or len(scores[0]) < 2:
+    if not query_tokens or (score_range is None and len(scores[0]) < 2):
         return scores, indexes
 
     # Scale boost to score range (scores sorted ascending, lower = better)
-    score_range = float(scores[0][-1] - scores[0][0])
-    if score_range < 1e-6:
-        score_range = max(abs(float(scores[0][0])) * 0.1, 0.01)
+    if score_range is None:
+        score_range = score_spread(scores[0][0], scores[0][-1])
     boost_per_term = -score_range * 0.5
     boost_cap = -score_range * 1.5
 

@@ -43,6 +43,7 @@ class SearchTrace:
             "rerankerSkipReason": None,
         }
         self._collections = []
+        self._pools = []
         self._response = None
 
     def set_query_raw(self, text):
@@ -72,6 +73,10 @@ class SearchTrace:
         coll = CollectionTrace(name=name, indexer=indexer, fetch_k=fetch_k)
         self._collections.append(coll)
         return coll
+
+    def record_pool(self, **pool):
+        """Record one pass that ranked several collections as one list."""
+        self._pools.append(pool)
 
     def set_response_meta(self, *, best_score=None, no_confident_results=False,
                           retry_hints=None, dropped_by_min_relevance=0, reranked=True):
@@ -111,6 +116,8 @@ class SearchTrace:
             "totalMs": delta_ms(self._t_start, time.monotonic()),
             "schemaVersion": SCHEMA_VERSION,
         }
+        if self._pools:
+            out["pools"] = [dict(p) for p in self._pools]
         if self._response is not None:
             out["response"] = dict(self._response)
         return out
@@ -226,6 +233,7 @@ class NullSearchTrace:
     def set_response_meta(self, *, best_score=None, no_confident_results=False,
                           retry_hints=None, dropped_by_min_relevance=0, reranked=True): pass
     def set_corrective(self, corrective): pass
+    def record_pool(self, **pool): pass
 
     def start_collection(self, name, indexer, fetch_k):
         return NULL_COLLECTION_TRACE

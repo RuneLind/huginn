@@ -329,6 +329,8 @@ After reranking, **title boost** adjusts scores for documents whose filename mat
 
 **Note:** For English queries (3+ words), the reranker is automatically skipped because it collapses scores for cross-lingual (EN→NO) pairs. The hybrid search scores are used directly.
 
+**Several collections** are ranked as if they were one index. Each collection finds its own candidates; then all FAISS hits are ordered by distance, the BM25 hits take turns (every collection's best, then every collection's second), and the two lists are fused with the same RRF. The cross-encoder scores the best of that one list, as many as for a single collection, so a search over twenty collections scores no more than a search in one. If any of the collections would skip the reranker, nothing is scored. See [search-invariants.md](search-invariants.md), number 6.
+
 ### Step 3c: Graph Context Enrichment
 
 After ranking, each result is annotated with structured relationship information from the knowledge graph:

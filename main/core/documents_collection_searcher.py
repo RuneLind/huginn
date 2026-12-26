@@ -2,6 +2,9 @@ import hashlib
 import json
 import logging
 import time
+from dataclasses import dataclass
+
+import numpy as np
 
 from main.core import search_policy
 from main.core.search_trace import NULL_TRACE
@@ -16,6 +19,26 @@ except ImportError:
     _langdetect_available = False
 
 logger = logging.getLogger(__name__)
+
+
+def candidate_counts(max_number_of_chunks, scored):
+    """``(keep, fetch)``: how many hits a search keeps, and how many it asks the index for.
+
+    More than asked for, because duplicates and the noise filter take some away;
+    more still when the reranker decides which of them stay.
+    """
+    keep = max_number_of_chunks + max(3, max_number_of_chunks // 3)
+    return keep, int(keep * 1.5) if scored else keep
+
+
+@dataclass
+class Candidates:
+    """What the index of one collection returned for one search."""
+    scores: np.ndarray
+    indexes: np.ndarray
+    breakdown: dict | None  # {"faiss" | "bm25" | "rrf": [(chunk_id, place, score)]}
+    trace: object
+    timings: dict  # milliseconds per stage
 
 
 def deduplicate_document(doc_id, doc_url, text_provider, seen_urls, seen_text_hashes):
@@ -89,63 +112,107 @@ class DocumentCollectionSearcher:
             with expansion terms instead of the user's actual intent.
         """
         t_start = time.monotonic()
-        self._doc_cache = {}
 
         if trace is None:
             trace = NULL_TRACE
         if title_boost_query is None:
             title_boost_query = text
 
-        skip_reason = self._reranker_skip_reason(text, skip_reranker)
+        skip_reason = self.reranker_skip_reason(text, skip_reranker)
         use_reranker = skip_reason is None
         if skip_reason:
             trace.set_reranker_skipped(True, reason=skip_reason)
 
-        # Overfetch to compensate for dedup/confidence filtering reducing result count
-        dedup_buffer = max(3, max_number_of_chunks // 3)
-        effective_chunks = max_number_of_chunks + dedup_buffer
+        keep, fetch_k = candidate_counts(max_number_of_chunks, use_reranker)
+        found = self.fetch_candidates(text, fetch_k, trace)
+        scores, indexes, coll_trace = found.scores, found.indexes, found.trace
 
-        fetch_k = int(effective_chunks * 1.5) if use_reranker else effective_chunks
+        if use_reranker:
+            t_index = time.monotonic()
+            chunk_texts = self.get_chunk_texts(indexes)
+            t_chunks = time.monotonic()
+            if coll_trace.enabled:
+                scores, indexes, ce_breakdown = self.reranker.rerank(
+                    text, scores, indexes, chunk_texts, keep, return_ce_scores=True
+                )
+                for rank, (chunk_id, ce_score) in enumerate(ce_breakdown):
+                    coll_trace.record_stage("ce", chunk_id=chunk_id, rank=rank, score=ce_score)
+            else:
+                scores, indexes = self.reranker.rerank(text, scores, indexes, chunk_texts, keep)
+            found.timings.update(
+                chunkLoad=delta_ms(t_index, t_chunks),
+                rerank=delta_ms(t_chunks, time.monotonic()),
+            )
+            logger.info(
+                f"Search '{self.collection_name}' ({len(chunk_texts)} candidates): "
+                f"index={found.timings['indexFetch']}ms, chunks={found.timings['chunkLoad']}ms, "
+                f"rerank={found.timings['rerank']}ms"
+            )
+        else:
+            logger.info(f"Search '{self.collection_name}' (no rerank): index={found.timings['indexFetch']}ms")
+
+        response = self.finish(
+            found, scores, indexes,
+            scored=use_reranker,
+            title_boost_query=title_boost_query,
+            t_start=t_start,
+            max_number_of_documents=max_number_of_documents,
+            include_text_content=include_text_content,
+            include_all_chunks_content=include_all_chunks_content,
+            include_matched_chunks_content=include_matched_chunks_content,
+        )
+        logger.info(f"Search '{self.collection_name}' total: {delta_ms(t_start, time.monotonic())}ms")
+        return response
+
+    def fetch_candidates(self, text, fetch_k, trace, for_pool=False):
+        """The part of a search before scoring: ask the index, record its places.
+
+        ``for_pool``: the caller ranks the hits of several collections itself
+        (``pooled_search``). It needs both lists also without a trace, and this
+        collection's own fusion is then not a stage of the search.
+        """
+        self._doc_cache = {}
         coll_trace = trace.start_collection(
             name=self.collection_name,
             indexer=self.indexer.get_name(),
             fetch_k=fetch_k,
         )
 
-        capture_breakdown = coll_trace.enabled and getattr(self.indexer, "supports_breakdown", False)
-
         t0 = time.monotonic()
-        if capture_breakdown:
+        breakdown = None
+        if (coll_trace.enabled or for_pool) and getattr(self.indexer, "supports_breakdown", False):
             scores, indexes, breakdown = self.indexer.search(text, fetch_k, return_breakdown=True)
-            self._record_index_breakdown(coll_trace, breakdown)
         else:
             scores, indexes = self.indexer.search(text, fetch_k)
-        t_index = time.monotonic()
+        if for_pool:
+            if breakdown is None:
+                breakdown = {"faiss": [
+                    (int(chunk_id), place, float(scores[0][place]))
+                    for place, chunk_id in enumerate(indexes[0]) if chunk_id >= 0
+                ]}
+            breakdown.pop("rrf", None)
+        if coll_trace.enabled and breakdown:
+            self._record_index_breakdown(coll_trace, breakdown)
 
-        if use_reranker:
-            chunk_texts = self._get_chunk_texts(indexes)
-            t_chunks = time.monotonic()
-            if coll_trace.enabled:
-                scores, indexes, ce_breakdown = self.reranker.rerank(
-                    text, scores, indexes, chunk_texts, effective_chunks, return_ce_scores=True
-                )
-                for rank, (chunk_id, ce_score) in enumerate(ce_breakdown):
-                    coll_trace.record_stage("ce", chunk_id=chunk_id, rank=rank, score=ce_score)
-            else:
-                scores, indexes = self.reranker.rerank(text, scores, indexes, chunk_texts, effective_chunks)
-            t_rerank = time.monotonic()
-            logger.info(
-                f"Search '{self.collection_name}' ({len(chunk_texts)} candidates): "
-                f"index={delta_ms(t0, t_index)}ms, chunks={delta_ms(t_index, t_chunks)}ms, "
-                f"rerank={delta_ms(t_chunks, t_rerank)}ms"
-            )
-        else:
-            t_chunks = t_index
-            t_rerank = t_index
-            logger.info(f"Search '{self.collection_name}' (no rerank): index={delta_ms(t0, t_index)}ms")
+        return Candidates(scores, indexes, breakdown, coll_trace, {
+            "indexFetch": delta_ms(t0, time.monotonic()), "chunkLoad": 0, "rerank": 0,
+        })
 
+    def finish(self, found, scores, indexes, *, scored, title_boost_query, t_start,
+               score_range=None,
+               max_number_of_documents=None,
+               include_text_content=False,
+               include_all_chunks_content=False,
+               include_matched_chunks_content=False):
+        """The part of a search after scoring: title boost, documents, cut, noise filter.
+
+        ``score_range`` is the spread for the title boost when these hits are
+        only a part of the ranked list; see ``apply_title_boost``.
+        """
+        coll_trace = found.trace
+        t_scored = time.monotonic()
         scores, indexes = search_policy.apply_title_boost(
-            title_boost_query, scores, indexes, self._mapping, coll_trace
+            title_boost_query, scores, indexes, self._mapping, coll_trace, score_range
         )
         t_boost = time.monotonic()
 
@@ -160,11 +227,11 @@ class DocumentCollectionSearcher:
             "collectionName": self.collection_name,
             "indexerName": self.indexer.get_name(),
             "results": results,
-            "reranked": use_reranker,
+            "reranked": scored,
         }
 
         results_before_filter = len(results)
-        if use_reranker and results:
+        if scored and results:
             response = search_policy.apply_confidence_filtering(response)
         if coll_trace.enabled:
             filtered = response["results"]
@@ -179,18 +246,14 @@ class DocumentCollectionSearcher:
 
         t_end = time.monotonic()
         coll_trace.set_timings(
-            indexFetch=delta_ms(t0, t_index),
-            chunkLoad=delta_ms(t_index, t_chunks),
-            rerank=delta_ms(t_chunks, t_rerank),
-            titleBoost=delta_ms(t_rerank, t_boost),
+            **found.timings,
+            titleBoost=delta_ms(t_scored, t_boost),
             assembly=delta_ms(t_boost, t_end),
             total=delta_ms(t_start, t_end),
         )
-
-        logger.info(f"Search '{self.collection_name}' total: {delta_ms(t_start, t_end)}ms")
         return response
 
-    def _reranker_skip_reason(self, text, caller_skip_reranker):
+    def reranker_skip_reason(self, text, caller_skip_reranker):
         if not self.reranker:
             return "no_reranker"
         if caller_skip_reranker:
@@ -258,7 +321,7 @@ class DocumentCollectionSearcher:
             self.persister.read_text_file(f"{indexes_base_path}/index_document_mapping.json")
         )
 
-    def _get_chunk_texts(self, indexes):
+    def get_chunk_texts(self, indexes):
         """Look up chunk text for each candidate index."""
         mapping = self._mapping
 

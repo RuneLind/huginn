@@ -14,6 +14,11 @@ result merging, chunk sorting). Conversion to a 0.0–1.0 relevance
 error anywhere in the chain reverses ranking silently — there is no assertion
 that catches it.
 
+Two places hold higher = better for a moment: `HybridSearchIndexer` and
+`rank_as_one` (`main/core/pooled_search.py`) sort fused scores descending, and
+the cross-encoder's own scores are descending too. Both are negated before they
+reach `DocumentCollectionSearcher.finish`.
+
 ## 2. `reranked` is a calibration honesty contract, not a flag
 
 When the cross-encoder didn't run, results carry rank-based relevance — an
@@ -23,6 +28,11 @@ per-result relevance by rank, and `confidence_band` never returns `"high"` for
 non-reranked results. Consumers (notably Muninn) depend on this: `bestScore`
 from a non-reranked response must not be read as a real confidence estimate.
 Don't "fix" the cap.
+
+An answer over several collections is scored as a whole or not at all (number
+6), so `reranked` has one value for all of its results. `lowConfidence` also
+speaks of the whole answer: a scored answer in which every hit is weak. One
+collection with only weak hits beside a good one does not set it.
 
 ## 3. Confidence thresholds have one source of truth
 
@@ -60,3 +70,33 @@ searcher.
 
 "Consolidate all entry points onto one pipeline" is a non-goal; only the two
 in-process paths are meant to converge.
+
+`search_and_shape` calls `DocumentCollectionSearcher.search` for one collection
+and `pooled_search.search_as_one` for several. The two share the steps before
+and after scoring (`fetch_candidates`, `finish`); don't give either its own copy.
+
+## 6. Several collections have one order
+
+`search_as_one` ranks the hits of all collections as one list, keeps as many as
+a single collection would score, and scores them in one pass. The scores of the
+results then compare across collections, which is what lets
+`shape_search_results` merge by score. It rests on three things:
+
+- **One embedder.** FAISS hits are ordered by distance over all collections.
+  Distances compare only because `KnowledgeStore` gives every collection the
+  same `shared_embedder`. A collection with an embedder of its own must not
+  join the common list. In a mixed request, where an aliased collection is
+  searched with an alias in place of a name, the two query vectors differ by
+  that word; the distances are then compared as if they did not.
+- **BM25 by turns.** A word's weight depends on how common it is in the
+  collection, so BM25 scores do not compare. Every collection's best hit comes
+  first, then every collection's second; the score decides only within a turn.
+- **One kind of score.** Fused scores are around -0.03 and cross-encoder scores
+  between -1 and 0, so a list with both would be sorted by which kind a hit has.
+  When any collection would skip scoring (no reranker, the caller opted out, an
+  English query), nothing is scored. Never merge scored and unscored hits.
+
+The title boost scales with the spread of the scores, so it gets the spread of
+the common list, the same for every collection. A metadata filter runs after
+the ranking; with one, every collection adds a full share to the common list,
+and scoring costs as much as searching each collection alone.

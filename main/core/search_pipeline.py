@@ -1,12 +1,13 @@
 """Shared search orchestration for the HTTP route and the MCP stdio tools.
 
 Both ``/api/search`` (``routes/search.py``) and ``build_search_tool_fn``
-(``mcp_search_tool.py``) run the same per-collection sequence: search each
-target searcher, shape the combined results, and apply graph-context
-enrichment. They run it twice each — once for the initial query and once for
-the corrective-rescue rerun. ``search_and_shape`` owns that sequence so all
-four call sites share one copy.
+(``mcp_search_tool.py``) run the same sequence: search the target collections,
+shape the combined results, and apply graph-context enrichment. They run it
+twice each — once for the initial query and once for the corrective-rescue
+rerun. ``search_and_shape`` owns that sequence so all four call sites share one
+copy.
 """
+from main.core.pooled_search import search_as_one
 from main.core.query_log import log_search_request
 from main.core.search_response_formatter import (
     run_corrective_search,
@@ -60,7 +61,11 @@ def search_and_shape(
     unaliased_query=None,
     unaliased_title_boost_query=None,
 ):
-    """Search every target searcher with ``query``, shape, and graph-enrich.
+    """Search the target collections with ``query``, shape, and graph-enrich.
+
+    One collection is searched with its own ``DocumentCollectionSearcher.search``.
+    Several are ranked as one list and the best of it is scored in one pass
+    (``pooled_search.search_as_one``).
 
     Args:
         target_searchers: ``{collection_name: searcher}`` (a single entry for the
@@ -70,7 +75,7 @@ def search_and_shape(
         detected_entities: entities from query augmentation, for enrichment.
         trace: the per-request search trace (or a no-op trace).
         title_boost_query: raw query used for title-boost token matching.
-        search_kwargs: forwarded to ``searcher.search`` (caps, include flags,
+        search_kwargs: forwarded to the search (caps, include flags,
             ``skip_reranker``).
         shape_kwargs: forwarded to ``shape_search_results`` (limit, brief,
             filters, ...).
@@ -84,24 +89,32 @@ def search_and_shape(
             second by every collection (``_title_boost_text``).
 
     Returns:
-        ``(results, per_collection, any_low_confidence)``.
+        ``(results, per_collection, low_confidence)``.
     """
     registries = alias_registries or {}
-    per_collection = []
-    for coll_name, searcher in target_searchers.items():
-        registry = registries.get(coll_name)
-        search_result = searcher.search(
-            _search_text(query, unaliased_query, registry),
+    texts = {
+        name: _search_text(query, unaliased_query, registries.get(name))
+        for name in target_searchers
+    }
+    boost_text = _title_boost_text(title_boost_query, unaliased_title_boost_query)
+    if len(target_searchers) > 1:
+        per_collection = search_as_one(
+            target_searchers, texts,
+            title_boost_query=boost_text,
             trace=trace,
-            title_boost_query=_title_boost_text(
-                title_boost_query, unaliased_title_boost_query),
+            filtered=any(shape_kwargs.get(key) for key in ("project", "git_branch", "tags")),
             **search_kwargs,
         )
-        per_collection.append((coll_name, search_result))
+    else:
+        per_collection = [
+            (name, searcher.search(
+                texts[name], trace=trace, title_boost_query=boost_text, **search_kwargs))
+            for name, searcher in target_searchers.items()
+        ]
 
-    results, any_low_confidence = shape_search_results(per_collection, **shape_kwargs)
+    results, low_confidence = shape_search_results(per_collection, **shape_kwargs)
     augmenter.enrich_results(results, detected_entities)
-    return results, per_collection, any_low_confidence
+    return results, per_collection, low_confidence
 
 
 def run_search_request(
@@ -129,6 +142,8 @@ def run_search_request(
     to duplicate: the initial ``search_and_shape``, the ``reranked`` honesty
     computation, the corrective-rescue rerun closure, the ``run_corrective_search``
     call, and the ``graph_answer`` / ``lowConfidence`` merge onto the response.
+    ``lowConfidence`` speaks of the whole answer: it is set when every hit is
+    weak, not when one of several collections has only weak hits.
 
     Callers keep only transport-specific glue: building ``search_kwargs`` /
     ``shape_kwargs`` from their own request params, running query augmentation
@@ -146,7 +161,7 @@ def run_search_request(
         detected_entities: entities from query augmentation.
         graph_answer: direct graph answer (or falsy); merged onto the response.
         trace: the per-request search trace (or a no-op trace).
-        search_kwargs: forwarded to ``searcher.search``.
+        search_kwargs: forwarded to ``search_and_shape``.
         shape_kwargs: forwarded to ``shape_search_results``.
         min_relevance: drop-weak threshold (or ``None``).
         corrective_mode: ``"auto" | "off" | "force"``. The result limit for
@@ -169,7 +184,7 @@ def run_search_request(
         The response dict (``graph_answer`` / ``lowConfidence`` merged in;
         trace-field merge is left to the caller).
     """
-    results, per_collection, any_low_confidence = search_and_shape(
+    results, per_collection, low_confidence = search_and_shape(
         target_searchers,
         search_query,
         augmenter=augmenter,
@@ -229,7 +244,7 @@ def run_search_request(
     )
     if graph_answer:
         response["graph_answer"] = graph_answer
-    if any_low_confidence:
+    if low_confidence:
         response["lowConfidence"] = True
     log_search_request(
         collections=target_searchers.keys(),
