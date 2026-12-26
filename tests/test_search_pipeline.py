@@ -10,6 +10,7 @@ import pytest
 from main.core.search_pipeline import run_search_request, search_and_shape
 from main.core.search_trace import create_trace
 from main.graph.graph_search_augmenter import GraphSearchAugmenter
+from tests.search_fakes import make_collection, make_reranker
 
 
 class _FakeSearcher:
@@ -67,11 +68,11 @@ class _RecordingAugmenter(GraphSearchAugmenter):
 class TestSearchAndShape:
 
     def test_searches_every_collection_and_shapes(self):
-        s1 = _FakeSearcher(_raw_response(doc_id="a", url="https://example.com/a"))
-        s2 = _FakeSearcher(_raw_response(doc_id="b", url="https://example.com/b"))
+        s1 = make_collection("c1", [(1, "a", 0.1, 2.0)])
+        s2 = make_collection("c2", [(1, "b", 0.2, 1.0)])
         augmenter = _RecordingAugmenter()
 
-        results, per_collection, any_low = search_and_shape(
+        results, per_collection, low = search_and_shape(
             {"c1": s1, "c2": s2},
             "the query",
             augmenter=augmenter,
@@ -82,18 +83,16 @@ class TestSearchAndShape:
             shape_kwargs=dict(limit=10),
         )
 
-        assert s1.calls[0]["query"] == "the query"
-        assert s2.calls[0]["query"] == "the query"
-        assert s1.calls[0]["title_boost_query"] == "the query"
+        assert [text for text, _ in s1.indexer.calls + s2.indexer.calls] == ["the query"] * 2
         assert [name for name, _ in per_collection] == ["c1", "c2"]
-        assert len(results) == 2
-        assert any_low is False
+        assert [(r["collection"], r["id"]) for r in results] == [("c1", "a"), ("c2", "b")]
+        assert low is False
         # enrichment ran on the shaped results
         assert augmenter.enrich_calls and augmenter.enrich_calls[0][0] is results
 
     def test_low_confidence_propagates(self):
         s1 = _FakeSearcher(_raw_response(low_confidence=True))
-        results, _, any_low = search_and_shape(
+        results, _, low = search_and_shape(
             {"c1": s1},
             "q",
             augmenter=GraphSearchAugmenter(None),
@@ -103,7 +102,7 @@ class TestSearchAndShape:
             search_kwargs=_search_kwargs(),
             shape_kwargs=dict(limit=10),
         )
-        assert any_low is True
+        assert low is True
 
     def test_forwards_search_kwargs(self):
         s1 = _FakeSearcher(_raw_response())
@@ -172,17 +171,17 @@ class TestRunSearchRequest:
 
     def test_reranked_true_when_all_collections_reranked(self):
         response = _run({
-            "c1": _FakeSearcher(_raw_response(doc_id="a", url="https://example.com/a", reranked=True)),
-            "c2": _FakeSearcher(_raw_response(doc_id="b", url="https://example.com/b", reranked=True)),
+            name: make_collection(name, [(1, "a", 0.1, 2.0)], reranker=make_reranker(lambda text: 0.9))
+            for name in ("c1", "c2")
         })
         assert response["reranked"] is True
 
     def test_reranked_false_when_any_collection_not_reranked(self):
-        # Mirrors the HTTP route's ``all(...)`` honesty rule: one non-reranked
-        # collection makes the whole response non-reranked.
+        # Scores of two kinds do not compare, so one collection that cannot be
+        # scored leaves the whole answer unscored.
         response = _run({
-            "c1": _FakeSearcher(_raw_response(doc_id="a", url="https://example.com/a", reranked=True)),
-            "c2": _FakeSearcher(_raw_response(doc_id="b", url="https://example.com/b", reranked=False)),
+            "c1": make_collection("c1", [(1, "a", 0.1, 2.0)], reranker=make_reranker(lambda text: 0.9)),
+            "c2": make_collection("c2", [(1, "b", 0.2, 1.0)]),
         })
         assert response["reranked"] is False
 

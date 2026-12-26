@@ -280,16 +280,19 @@ def shape_search_results(
     Performs per-document chunk shaping, metadata filtering, score sorting,
     rank-relevance override for non-reranked results, ``confidenceBand``
     tagging, and internal-field cleanup. Returns (results_capped_at_limit,
-    any_low_confidence).
+    low_confidence), where low_confidence means that every collection that found
+    something found only weak hits.
 
     Graph augmentation (query expansion before, per-result context after) is
     the caller's concern — this function only shapes raw search output.
     """
     all_results = []
-    any_low_confidence = False
+    weak = good = False
     for coll_name, search_result in per_collection_results:
         if search_result.get("lowConfidence"):
-            any_low_confidence = True
+            weak = True
+        elif search_result.get("results"):
+            good = True
         is_reranked = search_result.get("reranked", True)
         for doc in search_result.get("results", []):
             shaped = _shape_doc(doc, coll_name, is_reranked, brief, max_chunk_chars, max_chunks_per_doc)
@@ -318,7 +321,7 @@ def shape_search_results(
         r.pop("_reranked", None)
         for chunk in r.get("matchedChunks", []):
             chunk.pop("score", None)
-    return top, any_low_confidence
+    return top, weak and not good
 
 
 def _compute_corrective_signal(

@@ -29,6 +29,7 @@ from unittest.mock import MagicMock
 
 import collection_search_cmd_adapter as search_cli
 from knowledge_api_server import app
+from main.core.documents_collection_searcher import DocumentCollectionSearcher
 from main.core.mcp_search_tool import build_search_tool_fn
 from main.core.search_pipeline import search_and_shape
 from main.core.search_policy import apply_title_boost
@@ -47,6 +48,7 @@ from main.privacy.query_privacy import (
 )
 from main.routes import ingest as ingest_routes
 from main.runtime.knowledge_store import KnowledgeStore, get_store
+from tests.search_fakes import make_collection, make_reranker
 from tests.test_privacy_pipeline import FIXTURE_MAP
 
 NAME = "Ada Example"          # -> dev-01
@@ -170,18 +172,29 @@ class TestExpansionTermFilter:
 
 # --- 2. per-collection application in the pipeline --------------------------
 
-class _FakeSearcher:
-    def __init__(self, response=None):
-        self.response = response or {"results": [], "reranked": True}
+class _RecordingSearcher(DocumentCollectionSearcher):
+    """A real searcher that notes the texts it searches and boosts titles with."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.calls = []
 
-    def search(self, query, **kwargs):
-        self.calls.append({"query": query, **kwargs})
-        return self.response
+    def fetch_candidates(self, text, *args, **kwargs):
+        self.calls.append({"query": text})
+        return super().fetch_candidates(text, *args, **kwargs)
+
+    def finish(self, *args, title_boost_query, **kwargs):
+        self.calls[-1]["title_boost_query"] = title_boost_query
+        return super().finish(*args, title_boost_query=title_boost_query, **kwargs)
 
     def queries(self):
         return [call["query"] for call in self.calls] + \
                [call.get("title_boost_query") for call in self.calls]
+
+
+def _empty_searcher():
+    """Finds nothing, so the rescue search always has a reason to run."""
+    return make_collection("notes", [], cls=_RecordingSearcher, reranker=make_reranker(lambda text: 0))
 
 
 def _search_kwargs():
@@ -203,7 +216,7 @@ def _shape(**kwargs):
 class TestPerCollectionQueryText:
 
     def test_mixed_request_searches_each_collection_in_its_own_space(self, registry):
-        armed, plain = _FakeSearcher(), _FakeSearcher()
+        armed, plain = _empty_searcher(), _empty_searcher()
         _shape(
             target_searchers={"armed": armed, "plain": plain},
             query=f"{ALIAS} sak",
@@ -218,7 +231,7 @@ class TestPerCollectionQueryText:
 
     def test_armed_collection_is_dealiased_even_if_the_caller_forgot(self, registry):
         """The seam is idempotent, so it is also a backstop."""
-        armed = _FakeSearcher()
+        armed = _empty_searcher()
         _shape(
             target_searchers={"armed": armed},
             query=f"{NAME} sak",
@@ -228,7 +241,7 @@ class TestPerCollectionQueryText:
         assert armed.calls[0]["query"] == f"{ALIAS} sak"
 
     def test_out_of_scope_only_request_is_untouched(self):
-        plain = _FakeSearcher()
+        plain = _empty_searcher()
         _shape(
             target_searchers={"plain": plain},
             query=f"{NAME} sak",
@@ -238,7 +251,7 @@ class TestPerCollectionQueryText:
         assert plain.calls[0]["query"] == f"{NAME} sak"
 
     def test_no_registries_at_all_changes_nothing(self):
-        plain = _FakeSearcher()
+        plain = _empty_searcher()
         _shape(target_searchers={"plain": plain}, query="q", title_boost_query="q")
         assert plain.calls[0]["query"] == "q"
 
@@ -282,7 +295,7 @@ class TestTitleBoostStaysInNameSpace:
             is None
 
     def test_an_armed_collection_gets_the_raw_title_boost_text(self, registry):
-        armed = _FakeSearcher()
+        armed = _empty_searcher()
         _shape(
             target_searchers={"armed": armed},
             query=f"{ALIAS} sak",
@@ -348,8 +361,8 @@ class _RouteCase:
     """One /api/search call against a two-collection store, one armed."""
 
     def setup_method(self):
-        self.armed = _FakeSearcher()
-        self.plain = _FakeSearcher()
+        self.armed = _empty_searcher()
+        self.plain = _empty_searcher()
 
     def teardown_method(self):
         app.dependency_overrides.pop(get_store, None)
@@ -685,7 +698,7 @@ class TestMcpSearchToolDealiases:
     seam with no de-alias at all."""
 
     def _run(self, registry, query, graph=None, **kwargs):
-        searcher = _FakeSearcher()
+        searcher = _empty_searcher()
         search_fn = build_search_tool_fn(
             searcher, "armed", GraphSearchAugmenter(graph),
             max_number_of_chunks=20, max_number_of_documents=5,
@@ -728,14 +741,14 @@ class TestMcpSearchToolDealiases:
 class TestIngestSimilarityDealiases:
 
     def test_the_similarity_query_is_rewritten_for_an_armed_collection(self, registry):
-        searcher = _FakeSearcher({"results": []})
+        searcher = _empty_searcher()
         store = _StubStore({"armed": searcher}, {"armed": registry})
         ingest_routes._similar_for_collection(
             store, "armed", f"{NAME} rolle", lambda doc: False)
         assert searcher.calls[0]["query"] == f"{ALIAS} rolle"
 
     def test_an_out_of_scope_collection_is_untouched(self):
-        searcher = _FakeSearcher({"results": []})
+        searcher = _empty_searcher()
         store = _StubStore({"plain": searcher}, {"plain": None})
         ingest_routes._similar_for_collection(
             store, "plain", f"{NAME} rolle", lambda doc: False)

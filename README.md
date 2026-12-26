@@ -158,7 +158,7 @@ The `KNOWLEDGE_DESCRIPTION` tells the AI agent what it's searching, so it knows 
 
 ### Search tracing (optional)
 
-Set `HUGINN_TRACE_POINTER=1` on **both** the API server and the MCP adapter to attach a per-search trace (FAISS / BM25 / RRF / cross-encoder ranks, timings, expansion terms) to every tool result via a short `huginn-trace-url:` pointer line. Orchestrators (e.g. Muninn) fetch the full trace from `GET /api/trace/<id>` and render it in their span UI; LLMs never see the trace. See [`docs/search-tracing-plan.md`](docs/search-tracing-plan.md) for the full env-var matrix and rollout plan.
+Set `HUGINN_TRACE_POINTER=1` on **both** the API server and the MCP adapter to attach a per-search trace (FAISS / BM25 / RRF / cross-encoder ranks, timings, expansion terms) to every tool result via a short `huginn-trace-url:` pointer line. Orchestrators (e.g. Muninn) fetch the full trace from `GET /api/trace/<id>` and render it in their span UI; LLMs never see the trace. [`main/core/search_trace.py`](main/core/search_trace.py) describes what a trace holds.
 
 ## Updating Collections
 

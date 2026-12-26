@@ -339,7 +339,7 @@ map stays local.
     (`<name>-aliased/documents/…` → `<name>/documents/…`, temp file +
     `os.replace`) — *this* is the canonical write-up of the incident behind it.
     The swap renames the *directory* and nothing else repointed those paths, so
-    `_get_chunk_texts` read nothing, the cross-encoder scored empty strings as
+    `get_chunk_texts` read nothing, the cross-encoder scored empty strings as
     uniform noise and the confidence filter dropped every result: perfect
     retrieval, empty answers, no error anywhere. All three live collections
     shipped that way for weeks, past a clean gate at every scan. (Everywhere
@@ -598,12 +598,13 @@ map stays local.
   - **An alias query needs nothing else.** `fag-01` reranks and scores normally
     (measured live on the repaired indexes: 5 results, best 0.958). The "the
     cross-encoder scores every candidate as uniform noise" reading was a
-    *symptom* of the swap bug above — `_get_chunk_texts` was reading nothing, so
+    *symptom* of the swap bug above — `get_chunk_texts` was reading nothing, so
     the CE was scoring empty strings. The hot path is unchanged by this seam,
     with one honest caveat: the reranker-skip decision
     (`_should_skip_reranker`) reads the word count and langdetect's verdict on
-    the text that collection is actually searched with, so it can differ between
-    collections in one mixed request.
+    the text a collection is actually searched with, which can differ from the
+    typed query. Several collections are scored together or not at all, so one
+    collection whose text is skipped leaves the whole answer unscored.
 
 ### Local sensitivity sweep
 

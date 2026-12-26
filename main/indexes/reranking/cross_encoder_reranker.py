@@ -25,6 +25,10 @@ class CrossEncoderReranker:
     def model_name(self):
         return self._model_name
 
+    def score(self, pairs):
+        """Score ``(query, passage)`` pairs; higher = more relevant."""
+        return self.model.predict(pairs, batch_size=8)
+
     def rerank(self, query, scores, indexes, chunk_texts, top_k, return_ce_scores=False):
         """Rerank candidates using cross-encoder scores.
 
@@ -48,8 +52,7 @@ class CrossEncoderReranker:
                 return scores, indexes, []
             return scores, indexes
 
-        pairs = [(query, text) for text in chunk_texts]
-        ce_scores = self.model.predict(pairs, batch_size=8)
+        ce_scores = self.score([(query, text) for text in chunk_texts])
 
         # Sort by cross-encoder score descending (higher = more relevant)
         full_order = np.argsort(ce_scores)[::-1]

@@ -1,12 +1,14 @@
 import numpy as np
 
+RRF_K = 60
+
 
 class HybridSearchIndexer:
     """Search-time wrapper combining FAISS and BM25 results via Reciprocal Rank Fusion."""
 
     supports_breakdown = True
 
-    def __init__(self, faiss_indexer, bm25_indexer, rrf_k=60):
+    def __init__(self, faiss_indexer, bm25_indexer, rrf_k=RRF_K):
         self.faiss_indexer = faiss_indexer
         self.bm25_indexer = bm25_indexer
         self.rrf_k = rrf_k

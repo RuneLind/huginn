@@ -16,7 +16,8 @@ Environment:
     HUGINN_TRACE_DEFAULT    "1"/"true"/"yes" to attach a per-search trace under
                             result.trace in the JSON tool result. Only enable when
                             an orchestrator (e.g. Muninn) strips the field before
-                            the LLM sees it. See docs/search-tracing-plan.md.
+                            the LLM sees it. main/core/search_trace.py describes
+                            the trace.
     KNOWLEDGE_GRAPH_PATH    Optional graph JSON path; combined with --graphPaths
     JIRA_GRAPH_PATH         and any auto-detected *_llm_graph.json files in the
     LLM_GRAPH_PATH          private sub-repo dirs (huginn-{nav,jarvis}/scripts/...).
