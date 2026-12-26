@@ -80,9 +80,16 @@ and after scoring (`fetch_candidates`, `finish`); don't give either its own copy
 
 ## 6. Several collections have one order
 
-`search_as_one` ranks the hits of all collections as one list, keeps as many as
-a single collection would score, and scores them in one pass. The scores of the
-results then compare across collections, which is what lets
+`search_as_one` ranks the hits of all collections as one list and scores the
+best of it in one pass: twice as many as a single collection would score
+(`POOL_FACTOR`). The first 3 of each collection by its own ranking
+(`FIRST_OF_EACH`) are always among them, also when that makes more. Distances
+favour passages in the language of the query, so without that share a collection
+in another language can be left out with good hits. An unscored search has no
+such share: it keeps the first of the common list, as many as a single
+collection keeps.
+
+The scores of the results compare across collections, which is what lets
 `shape_search_results` merge by score. The collection's name decides a tie, so
 the answer does not depend on the order the collections were loaded in. It rests
 on four things:
@@ -107,9 +114,15 @@ on four things:
 
 The title boost scales with the spread of the scores, so it gets the spread of
 the common list, the same for every collection; when that list has a single hit
-there is no spread and no boost, as in one collection. A metadata filter runs
-after the ranking. With one, the common list is not cut as a whole: each
-collection keeps its own first hits, as many as in a search alone, before
-scoring and again after it, in the common order. Otherwise a collection near the
-query could push out the one that holds the filtered documents. Scoring then
-costs as much as searching each collection alone.
+there is no spread and no boost, as in one collection. That spread can be
+wider than the spread within one collection, so a boost could lift noise over
+the line. A passage the cross-encoder scored as noise is therefore not boosted
+here, and the noise filter judges a document by its best passage before the
+boost. A search in one collection, or with a metadata filter, boosts such a
+passage too.
+
+A metadata filter runs after the ranking. With one, the common list is not cut
+as a whole: each collection keeps its own first hits, as many as in a search
+alone, before scoring and again after it, in the common order. Otherwise a
+collection near the query could push out the one that holds the filtered
+documents. Scoring then costs as much as searching each collection alone.

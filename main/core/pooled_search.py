@@ -16,6 +16,11 @@ from main.utils.performance import delta_ms
 
 logger = logging.getLogger(__name__)
 
+# How many times the passages of one collection a search over several scores.
+POOL_FACTOR = 2
+# This many hits of each collection are always scored.
+FIRST_OF_EACH = 3
+
 
 def rank_as_one(lists):
     """Rank the hits of several collections with the fusion of ``HybridSearchIndexer``.
@@ -65,8 +70,12 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
     t_index = time.monotonic()
 
     everything = rank_as_one({name: candidates.breakdown for name, candidates in found.items()})
-    ranked = _best(everything, fetch_k, of_each=filtered)
-    _record_places("rrf", ranked, found)
+    one_pool = scored and not filtered
+    if one_pool:
+        ranked = _to_score(everything, POOL_FACTOR * fetch_k, found)
+    else:
+        ranked = _best(everything, fetch_k, of_each=filtered)
+    _record_places("rrf", ranked if filtered else everything, found, only=dict(ranked))
     rank_ms = delta_ms(t_index, time.monotonic())
 
     rerank_ms = scored_count = 0
@@ -100,6 +109,7 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
             scored=scored,
             title_boost_query=title_boost_query,
             score_range=score_range,
+            leave_noise=one_pool,
             t_start=time.monotonic() - own_ms / 1000,
             **result_options,
         )))
@@ -112,6 +122,21 @@ def search_as_one(searchers, texts, *, title_boost_query, trace, filtered,
         delta_ms(t_start, t_index), rank_ms, rerank_ms, delta_ms(t_start, time.monotonic()),
     )
     return per_collection
+
+
+def _to_score(everything, count, found):
+    """The first hits of each collection by its own ranking, filled up to ``count`` in the common order.
+
+    Distances favour passages in the language of the query, so the best hits of a
+    collection in another language can be far down the common list.
+    """
+    chosen = {(name, int(chunk_id)) for name, candidates in found.items()
+              for chunk_id in candidates.indexes[0][:FIRST_OF_EACH] if chunk_id >= 0}
+    for hit, _ in everything:
+        if len(chosen) >= count:
+            break
+        chosen.add(hit)
+    return [(hit, score) for hit, score in everything if hit in chosen]
 
 
 def _best(ranked, count, of_each):
@@ -152,8 +177,8 @@ def _pairs(ranked, searchers, texts, found):
     return [(texts[name], passages[name, chunk_id]) for (name, chunk_id), _ in ranked]
 
 
-def _record_places(stage, ranked, found):
-    """Record each hit's place in the common list on the trace of its collection."""
+def _record_places(stage, ranked, found, only=None):
+    """Record each hit's place in ``ranked`` on the trace of its collection, or that of ``only`` some."""
     for place, ((name, chunk_id), score) in enumerate(ranked):
-        if found[name].trace.enabled:
+        if found[name].trace.enabled and (only is None or (name, chunk_id) in only):
             found[name].trace.record_stage(stage, chunk_id=chunk_id, rank=place, score=score)

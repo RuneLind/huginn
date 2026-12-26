@@ -64,8 +64,8 @@ def search_and_shape(
     """Search the target collections with ``query``, shape, and graph-enrich.
 
     One collection is searched with its own ``DocumentCollectionSearcher.search``.
-    Several are ranked as one list and the best of it is scored in one pass
-    (``pooled_search.search_as_one``).
+    Several are ranked as one list and scored in one pass: the best of that list
+    and the first few of each collection (``pooled_search.search_as_one``).
 
     Args:
         target_searchers: ``{collection_name: searcher}`` (a single entry for the

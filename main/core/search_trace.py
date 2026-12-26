@@ -19,7 +19,9 @@ What ``to_dict`` gives (camelCase; places count from 0, times are milliseconds):
 - ``pools``: one entry per pass that ranked several collections as one list, and
   absent when none did. ``collections`` is how many took part, ``candidates``
   how many hits the common list had before it was cut, ``scored`` how many the
-  cross-encoder read (0 = not scored), ``rankMs`` and ``rerankMs`` the time.
+  cross-encoder read (0 = not scored; without a metadata filter up to twice as
+  many as for one collection, or the first 3 of each when that is more),
+  ``rankMs`` and ``rerankMs`` the time.
 - ``response``: ``bestScore`` (before ``min_relevance``), ``noConfidentResults``,
   ``retryHints``, ``droppedByMinRelevance``, ``reranked`` and ``corrective``.
 - ``totalMs`` and ``schemaVersion``. New keys do not raise the version.
@@ -45,12 +47,15 @@ of the answer (noise, a duplicate, a filter, the limit). Each stage has ``rank``
 - ``bm25``: place and negated BM25 score in the collection's own list, lower =
   better.
 - ``rrf``: fused score, higher = better. After a common pass the place is the one
-  in the common list, and only the hits that were kept have it.
+  in the common list, and only the hits that were kept have it. The first 3 of
+  each collection are scored wherever they are, so their places can be far behind
+  the others. With a metadata filter the place counts only the kept hits.
 - ``ce``: the cross-encoder's score, higher = better, for every hit it read. After
   a common pass the place is the one in the common list.
 - ``final``: place within the collection after the title boost, and the score
   handed to the results, lower = better.
 - ``titleBoost``: ``applied`` and ``delta`` instead, only where a boost was given.
+  After a common pass without a metadata filter a passage scored as noise gets none.
 """
 
 import time
@@ -178,6 +183,7 @@ class CollectionTrace:
         # Keyed by document_id, not chunk_id: a title-match delta is applied to
         # every chunk of that doc, so we record it once and broadcast on output.
         self._title_boosts = {}
+        self._not_boosted = set()  # chunk ids of such a doc that did not get it
         self._confidence = None
         self._timings = {}
 
@@ -215,6 +221,9 @@ class CollectionTrace:
     def record_title_boost(self, document_id, delta):
         self._title_boosts[document_id] = float(delta)
 
+    def record_not_boosted(self, chunk_id):
+        self._not_boosted.add(chunk_id)
+
     def mark_dropped(self, chunk_id, reason):
         if reason not in VALID_DROP_REASONS:
             raise ValueError(f"unknown drop reason {reason!r}; expected one of {VALID_DROP_REASONS}")
@@ -242,7 +251,7 @@ class CollectionTrace:
             out = dict(c)
             out["stages"] = dict(c["stages"])
             doc_id = c.get("documentId")
-            if doc_id is not None and doc_id in self._title_boosts:
+            if doc_id in self._title_boosts and c["chunkId"] not in self._not_boosted:
                 out["stages"]["titleBoost"] = {
                     "applied": True,
                     "delta": self._title_boosts[doc_id],
@@ -290,6 +299,7 @@ class NullCollectionTrace:
     def record_stage(self, stage, chunk_id, rank, score): pass
     def annotate_candidate(self, chunk_id, document_id=None, doc_title=None, headings=None): pass
     def record_title_boost(self, document_id, delta): pass
+    def record_not_boosted(self, chunk_id): pass
     def mark_dropped(self, chunk_id, reason): pass
     def set_confidence(self, low_confidence, best_score, low_confidence_threshold,
                        noise_threshold, filtered_count): pass

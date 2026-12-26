@@ -60,7 +60,8 @@ def score_spread(best, worst):
     return spread
 
 
-def apply_title_boost(query, scores, indexes, mapping, coll_trace=None, score_range=None):
+def apply_title_boost(query, scores, indexes, mapping, coll_trace=None, score_range=None,
+                      leave_noise=False):
     """Boost scores for documents whose title matches query terms.
 
     Boost magnitude scales with the score spread so it works across
@@ -72,6 +73,9 @@ def apply_title_boost(query, scores, indexes, mapping, coll_trace=None, score_ra
     ``score_range`` is the spread to scale with when these scores are only a
     part of the list (several collections ranked as one); by default it is
     taken from ``scores``, and a single hit gets no boost.
+
+    ``leave_noise``: do not boost a passage the cross-encoder scored as noise,
+    so that the noise filter judges a document by its best passage.
     """
     query_tokens = set(re.findall(r'\w+', query.lower()))
     if not query_tokens or (score_range is None and len(scores[0]) < 2):
@@ -99,6 +103,10 @@ def apply_title_boost(query, scores, indexes, mapping, coll_trace=None, score_ra
             overlap = len(query_tokens & title_tokens)
             doc_boosts[doc_id] = max(boost_per_term * overlap, boost_cap) if overlap > 0 else 0.0
         if doc_boosts[doc_id] != 0.0:
+            if leave_noise and float(scores[0][i]) > NOISE_THRESHOLD:
+                if coll_trace is not None:
+                    coll_trace.record_not_boosted(int(chunk_id))
+                continue
             boosted_scores[i] += doc_boosts[doc_id]
             any_boost = True
 

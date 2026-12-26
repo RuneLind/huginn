@@ -200,6 +200,7 @@ class DocumentCollectionSearcher:
 
     def finish(self, found, scores, indexes, *, scored, title_boost_query, t_start,
                score_range=None,
+               leave_noise=False,
                max_number_of_documents=None,
                include_text_content=False,
                include_all_chunks_content=False,
@@ -207,12 +208,14 @@ class DocumentCollectionSearcher:
         """The part of a search after scoring: title boost, documents, cut, noise filter.
 
         ``score_range`` is the spread for the title boost when these hits are
-        only a part of the ranked list; see ``apply_title_boost``.
+        only a part of the ranked list, ``leave_noise`` keeps it from lifting
+        noise; see ``apply_title_boost``.
         """
         coll_trace = found.trace
         t_scored = time.monotonic()
         scores, indexes = search_policy.apply_title_boost(
-            title_boost_query, scores, indexes, self._mapping, coll_trace, score_range
+            title_boost_query, scores, indexes, self._mapping, coll_trace, score_range,
+            leave_noise,
         )
         t_boost = time.monotonic()
 

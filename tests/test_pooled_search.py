@@ -4,10 +4,12 @@
 ``search_and_shape`` / ``run_search_request`` with real searchers over fake
 indexes (``tests/search_fakes.py``).
 
-With ``CHUNKS`` = 6 one collection keeps 9 hits and scores 13.
+With ``CHUNKS`` = 6 one collection keeps 9 hits and scores 13; several together
+keep 9 and score 26.
 """
 import json
 import logging
+from collections import Counter
 from itertools import permutations
 from types import SimpleNamespace
 
@@ -24,6 +26,7 @@ from tests.test_privacy_pipeline import FIXTURE_MAP
 
 NAME, ALIAS = "Ada Example", "dev-01"  # invented, from FIXTURE_MAP
 CHUNKS, KEPT, SCORED = 6, 9, 13
+SCORED_TOGETHER = 26
 
 
 def _rows(first_id, count, *, distance, bm25=None, title="page"):
@@ -52,6 +55,12 @@ def _run(searchers, query="harvest", *, corrective="off", trace=None, skip_reran
         search_kwargs=dict(max_number_of_chunks=CHUNKS, max_number_of_documents=10,
                            include_matched_chunks_content=True, skip_reranker=skip_reranker),
         shape_kwargs=dict(limit=10), min_relevance=None, corrective_mode=corrective)
+
+
+def _places(trace, stage):
+    return {coll["name"]: sorted(c["stages"][stage]["rank"] for c in coll["candidates"]
+                                 if stage in c["stages"])
+            for coll in trace.to_dict()["collections"]}
 
 
 def _ids(results):
@@ -214,12 +223,60 @@ class TestScoredOnce:
         _, per_collection, _ = _shape(searchers)
         calls = scored_pairs(reranker)
         assert len(calls) == 1
-        assert len(calls[0]) == SCORED
+        assert len(calls[0]) == SCORED_TOGETHER
         # The five in both lists, then the nearest; wiki is furthest away.
-        assert sorted(text for _, text in calls[0]) == sorted(
-            [f"notes {n}" for n in range(1, 6)] + [f"articles {n}" for n in range(1, 9)])
+        assert [text for _, text in calls[0]] == (
+            [f"notes {n}" for n in range(1, 6)] + [f"articles {n}" for n in range(1, 14)]
+            + [f"wiki {n}" for n in range(1, 9)])
         assert sum(len(found["results"]) for _, found in per_collection) == KEPT
         assert all(found["reranked"] for _, found in per_collection)
+
+    @staticmethod
+    def _near_and(far_hits, model):
+        """``near`` alone could fill the scored list."""
+        reranker = make_reranker(model)
+        return reranker, {
+            "near": make_collection("near", _rows(1, 40, distance=0.1, bm25=1.0), reranker=reranker),
+            "far": make_collection("far", far_hits, reranker=reranker)}
+
+    def test_the_best_hits_of_a_far_collection_are_scored_and_found(self):
+        reranker, searchers = self._near_and(
+            _rows(1, 40, distance=0.8), lambda text: 0.9 if text == "far 1" else 0.3)
+        results, _, _ = _shape(searchers)
+        (pairs,) = scored_pairs(reranker)
+        assert [text for _, text in pairs] == (
+            [f"near {n}" for n in range(1, 24)] + [f"far {n}" for n in range(1, 4)])
+        assert _ids(results)[0] == ("far", "page-1")
+
+    def test_a_collections_own_first_hits_are_those_of_both_its_lists(self):
+        """6 to 8 are neither the nearest nor the best by words, but in both lists."""
+        reranker, searchers = self._near_and(
+            _rows(1, 5, distance=0.8) + _rows(6, 3, distance=0.9, bm25=1.0)
+            + [(n, f"page-{n}", None, 9.0) for n in range(10, 40)], lambda text: 0.5)
+        _shape(searchers)
+        (pairs,) = scored_pairs(reranker)
+        assert [text for _, text in pairs if "far" in text] == ["far 6", "far 7", "far 8"]
+        assert len(pairs) == SCORED_TOGETHER
+
+    def test_a_collection_with_fewer_hits_leaves_its_share_to_the_others(self):
+        reranker, searchers = self._near_and(_rows(1, 1, distance=0.8), lambda text: 0.5)
+        searchers["far"].indexer._results += [(-1, 3.4e38)] * 2
+        _shape(searchers)
+        assert Counter(text.split()[0] for _, text in scored_pairs(reranker)[0]) == {"near": 25, "far": 1}
+
+    def test_many_collections_still_have_three_each(self):
+        reranker = make_reranker(lambda text: 0.5)
+        names = [f"notes-{n}" for n in range(10)]
+        _shape({name: make_collection(name, _rows(1, 20, distance=0.1 * n, bm25=1.0), reranker=reranker)
+                for n, name in enumerate(names)})
+        (pairs,) = scored_pairs(reranker)
+        assert sorted(text for _, text in pairs) == [f"{name} {n}" for name in names for n in (1, 2, 3)]
+
+    def test_an_unscored_search_has_no_share_for_each_collection(self):
+        _, searchers = self._near_and(_rows(1, 40, distance=0.8), None)
+        results, per_collection, _ = _shape(searchers, skip_reranker=True)
+        assert _ids(results) == [("near", f"page-{n}") for n in range(1, KEPT + 1)]
+        assert sum(len(found["results"]) for _, found in per_collection) == KEPT
 
     def test_every_collection_is_asked_for_as_many_candidates_as_alone(self):
         reranker = make_reranker(lambda text: 0.9)
@@ -331,7 +388,14 @@ class TestFilter:
         reranker = make_reranker(lambda text: 0.9)
         _shape({n: make_collection(n, _rows(1, 20, distance=0.1, bm25=1.0), reranker=reranker)
                 for n in ("notes", "articles")}, filters=dict(project=None, git_branch=None, tags=None))
-        assert len(scored_pairs(reranker)[0]) == SCORED
+        assert len(scored_pairs(reranker)[0]) == SCORED_TOGETHER
+
+    def test_the_places_in_the_trace_count_the_hits_it_kept(self):
+        trace = create_trace(True)
+        _shape({"near": make_collection("near", _rows(1, 40, distance=0.1, bm25=1.0)),
+                "far": make_collection("far", _rows(1, 40, distance=0.8))},
+               filters=dict(project="p"), trace=trace)
+        assert _places(trace, "rrf") == {"near": list(range(KEPT)), "far": list(range(KEPT, 2 * KEPT))}
 
 
 class TestTitleBoost:
@@ -362,6 +426,54 @@ class TestTitleBoost:
         })
         assert response["results"] == []
         assert response["lowConfidence"] is True
+
+    @staticmethod
+    def _bees_and_a_guide(model, guide_passages=1):
+        reranker = make_reranker(model.get)
+        return {"notes": make_collection("notes", [(1, "bees", 0.1, 3.0)], reranker=reranker),
+                "articles": make_collection("articles", [
+                    (n, "harvest-guide", 0.4, 4.0 - n) for n in range(1, guide_passages + 1)],
+                    reranker=reranker)}
+
+    def test_a_title_does_not_lift_noise_beside_a_strong_hit(self):
+        response = _run(self._bees_and_a_guide({"notes 1": 0.9, "articles 1": 0.01}))
+        assert _ids(response["results"]) == [("notes", "bees")]
+        assert "lowConfidence" not in response
+
+    def test_a_title_lifts_the_good_passage_of_a_document_only(self):
+        trace = create_trace(True)
+        results, _, _ = _shape(self._bees_and_a_guide(
+            {"notes 1": 0.8, "articles 1": 0.01, "articles 2": 0.6}, guide_passages=2), trace=trace)
+        assert _ids(results) == [("articles", "harvest-guide"), ("notes", "bees")]
+        stages = {c["chunkId"]: c["stages"] for c in trace.to_dict()["collections"][1]["candidates"]}
+        # Half of 0.8 - 0.01, for the one query word in the title.
+        assert stages[2]["titleBoost"]["delta"] == pytest.approx(-0.395)
+        assert stages[2]["final"]["score"] == pytest.approx(-0.995)
+        assert "titleBoost" not in stages[1]
+        assert stages[1]["final"]["score"] == pytest.approx(-0.01)
+
+    def test_a_title_does_not_save_an_answer_of_noise(self):
+        response = _run(self._bees_and_a_guide({"notes 1": 0.01, "articles 1": 0.09}),
+                        "garden harvest (north)", corrective="auto")
+        assert response["results"] == []
+        assert response["lowConfidence"] is True
+        assert response["corrective"]["rescueFired"]
+
+    def test_a_title_still_counts_in_an_unscored_search(self):
+        """Fused scores are all on the noise side of the cross-encoder's line."""
+        results, _, _ = _shape(self._bees_and_a_guide({}), skip_reranker=True)
+        assert _ids(results) == [("articles", "harvest-guide"), ("notes", "bees")]
+
+    def test_a_search_with_a_filter_still_lifts_noise(self):
+        _, per_collection, _ = _shape(self._bees_and_a_guide({"notes 1": 0.9, "articles 1": 0.01}),
+                                      filters=dict(project="p"))
+        assert [d["id"] for _, found in per_collection for d in found["results"]] == ["bees", "harvest-guide"]
+
+    def test_one_collection_alone_still_lifts_noise(self):
+        reranker = make_reranker({"notes 1": 0.9, "notes 2": 0.01}.get)
+        results, _, _ = _shape({"notes": make_collection(
+            "notes", [(1, "bees", 0.1, 3.0), (2, "harvest-guide", 0.4, 2.0)], reranker=reranker)})
+        assert [r["id"] for r in results] == ["bees", "harvest-guide"]
 
     def test_a_single_hit_in_a_search_of_one_collection_gets_none(self):
         trace = create_trace(True)
@@ -410,7 +522,7 @@ class TestRescue:
         }, "garden harvest (north)", corrective="auto", trace=trace)
         rescue_query = response["corrective"]["queriesTried"][1]
         calls = scored_pairs(reranker)
-        assert [len(pairs) for pairs in calls] == [SCORED, SCORED]
+        assert [len(pairs) for pairs in calls] == [SCORED_TOGETHER, SCORED_TOGETHER]
         assert {query for query, _ in calls[1]} == {rescue_query}
         assert len(trace.to_dict()["pools"]) == 2
 
@@ -502,13 +614,22 @@ class TestTrace:
         assert sorted(s["rrf"]["rank"] for s in stages if "rrf" in s) == list(range(KEPT))
         assert traced["pools"][0]["scored"] == 0
 
+    def test_a_hit_scored_as_one_of_its_collections_first_keeps_its_common_place(self):
+        """All 39 passages ``near`` found come before the first one of ``far``."""
+        trace = create_trace(True)
+        reranker = make_reranker(lambda text: 0.5)
+        _shape({"near": make_collection("near", _rows(1, 40, distance=0.1, bm25=1.0), reranker=reranker),
+                "far": make_collection("far", _rows(1, 40, distance=0.8), reranker=reranker)}, trace=trace)
+        assert _places(trace, "rrf") == {"near": list(range(23)), "far": [39, 40, 41]}
+        assert trace.to_dict()["pools"][0]["scored"] == SCORED_TOGETHER
+
     def test_the_model_place_is_recorded_for_all_it_scored(self):
         trace = create_trace(True)
         reranker = make_reranker(lambda text: 0.9)
         _shape({n: make_collection(n, _rows(1, 20, distance=0.1, bm25=1.0), reranker=reranker)
                 for n in ("notes", "articles")}, trace=trace)
         stages = [c["stages"] for coll in trace.to_dict()["collections"] for c in coll["candidates"]]
-        assert sorted(s["ce"]["rank"] for s in stages if "ce" in s) == list(range(SCORED))
+        assert sorted(s["ce"]["rank"] for s in stages if "ce" in s) == list(range(SCORED_TOGETHER))
         assert sum("final" in s for s in stages) == KEPT
 
     def test_a_collection_records_its_own_time(self, monkeypatch):
