@@ -50,8 +50,8 @@ scripts/
 - **jira_collection_create_cmd_adapter.py** - Create vector collection
 
 ### Sanitizers
-- **pii_sanitizer.py** - PII detection and redaction (personnummer, emails, passwords)
-- **sanitize_jira_files.py** - Batch scan/redact PII from Jira markdown files (`--dryRun` / `--apply`)
+- **pii_sanitizer.py** - PII detection and redaction (personnummer by the rule of navikt/fnr-guard, test persons included; emails; passwords)
+- **sanitize_jira_files.py** - Batch scan/redact PII from Jira markdown files (`--dryRun` / `--apply`). Exits 1 when a file could not be read. It keeps each file's mtime, so an incremental index update does not pick up a washed file: rebuild the collection
 
 ## Usage
 

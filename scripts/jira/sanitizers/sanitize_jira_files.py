@@ -49,6 +49,7 @@ def scan_directory(
     """
     stats = {
         "files_scanned": 0,
+        "files_unreadable": 0,
         "files_with_pii": 0,
         "files_modified": 0,
         "total_findings": 0,
@@ -63,7 +64,9 @@ def scan_directory(
         try:
             original = md_file.read_text(encoding="utf-8")
         except Exception as e:
-            logger.warning(f"Could not read {md_file}: {e}")
+            # Not the exception text or the path: both can quote the content.
+            logger.error(f"Could not read file {i} of {total}: {type(e).__name__}")
+            stats["files_unreadable"] += 1
             continue
 
         stats["files_scanned"] += 1
@@ -213,6 +216,10 @@ def main():
 
     if args.report:
         write_findings_log(stats, Path(args.report), apply=args.apply)
+
+    if stats["files_unreadable"]:
+        logger.error(f"{stats['files_unreadable']} file(s) were not washed")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

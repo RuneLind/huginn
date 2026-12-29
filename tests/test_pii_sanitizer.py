@@ -1,0 +1,142 @@
+"""The Jira wash must leave no valid fødselsnummer behind.
+
+Numbers are computed, never written out: a literal here would be an 11-digit
+number with valid check digits in a public repo.
+"""
+
+import subprocess
+import sys
+
+import pytest
+
+from main.ingest import jira as jira_ingest
+from scripts.jira.fetchers.jira_fetcher import JiraFetcher
+from scripts.jira.sanitizers import sanitize_jira_files
+from scripts.jira.sanitizers.pii_sanitizer import PiiSanitizer
+
+MASK = "<redacted-personnummer>"
+
+
+def _number(day=10, month=1, year=80, remainder=0):
+    """A valid 11-digit number for the date. `remainder` 1-3 is the 2032 rule."""
+    for individual in range(100, 500):
+        nine = f"{day:02d}{month:02d}{year:02d}{individual:03d}"
+        digits = [int(c) for c in nine]
+        k1 = (remainder - sum(a * b for a, b in zip([3, 7, 6, 1, 8, 9, 4, 5, 2], digits))) % 11
+        if k1 == 10:
+            continue
+        k2 = -sum(a * b for a, b in zip([5, 4, 3, 2, 7, 6, 5, 4, 3, 2], digits + [k1])) % 11
+        if k2 == 10:
+            continue
+        return f"{nine}{k1}{k2}"
+    raise AssertionError("no valid number for that date")
+
+
+FNR = _number()
+
+
+def _wash(text):
+    return PiiSanitizer().sanitize(text).sanitized_text
+
+
+@pytest.mark.parametrize("before, after", [
+    ("https://modapp.example/person/", "?0"),
+    ("http://localhost:3000/sok/", "/?kilde=GOSY"),
+    ("MEL-1234/", "."),
+    ("sak #", ""),
+    ("bruker_", "_kopi"),
+    ("Fødselsnummer: ", "\n"),
+])
+def test_a_number_is_masked_whatever_stands_around_it(before, after):
+    assert _wash(before + FNR + after) == before + MASK + after
+
+
+@pytest.mark.parametrize("separator", [" ", "\u00a0", "-", "."])
+def test_a_number_written_in_two_groups_is_masked(separator):
+    assert _wash(f"fnr {FNR[:6]}{separator}{FNR[6:]} slutt") == f"fnr {MASK} slutt"
+
+
+@pytest.mark.parametrize("day, month", [
+    (50, 1),    # D-nummer
+    (10, 41),   # Dolly, or a real H-nummer
+    (10, 81),   # Tenor
+    (50, 41),   # synthetic D-nummer, Dolly
+    (50, 81),   # synthetic D-nummer, Tenor
+])
+def test_every_kind_of_number_is_masked(day, month):
+    assert _wash(_number(day, month)) == MASK
+
+
+@pytest.mark.parametrize("remainder", [1, 2, 3])
+def test_the_check_digits_that_come_in_2032_are_known(remainder):
+    assert _wash(_number(remainder=remainder)) == MASK
+
+
+def test_a_birth_date_an_earlier_wash_left_is_masked():
+    assert _wash(f"bruker {FNR[:6]}***** har søkt") == f"bruker {MASK} har søkt"
+
+
+@pytest.mark.parametrize("text", [
+    "https://github.com/navikt/x/actions/runs/12345678901",   # no valid date
+    FNR[:-1] + str((int(FNR[-1]) + 1) % 10),                   # wrong check digit
+    "1" + FNR,                                                 # 12 digits
+    FNR + "1",
+    f"{FNR[:6]}  {FNR[6:]}",                                   # two spaces
+    _number(29, 2, 80).replace("290280", "290281", 1),         # not a leap year
+])
+def test_other_numbers_are_left_alone(text):
+    assert _wash(text) == text
+
+
+def test_washing_twice_changes_nothing_more():
+    once = _wash(f"a {FNR} b {FNR[:6]}***** c")
+    assert _wash(once) == once
+    assert not PiiSanitizer().detect(once)
+
+
+def test_no_finding_holds_a_digit_of_the_number():
+    findings = PiiSanitizer().detect(f"{FNR} og {_number(10, 81)}")
+    assert [f.category for f in findings] == ["personnummer", "synthetic-personnummer"]
+    for finding in findings:
+        assert finding.matched_text == finding.redacted_text == MASK
+        assert finding.context == f"L1: {MASK}"
+
+
+# --- the filename, which becomes the document id ----------------------------
+
+def test_the_fetcher_washes_the_title_in_the_filename(tmp_path):
+    issue = {"key": "MELOSYS-1", "id": "1", "fields": {"summary": f"Feil for {FNR[:6]} {FNR[6:]}"}}
+    JiraFetcher("https://jira.example").save_issues_as_markdown([issue], str(tmp_path), {})
+    assert [f.name for f in tmp_path.rglob("*.md")] == ["MELOSYS-1_Feil_for_redacted_personnummer.md"]
+
+
+def test_the_ingest_route_washes_the_title_in_the_filename(tmp_path):
+    request = jira_ingest.JiraIngestRequest(
+        issueKey="MELOSYS-1", summary=f"Feil for {FNR}")
+    jira_ingest.ingest_jira(request, sources_path=str(tmp_path))
+    assert [f.name for f in tmp_path.iterdir()] == ["MELOSYS-1_Feil_for_redacted_personnummer.md"]
+
+
+# --- the batch script -------------------------------------------------------
+
+def test_the_script_washes_the_excluded_folder_too(tmp_path, monkeypatch):
+    excluded = tmp_path / ".excluded"
+    excluded.mkdir()
+    for folder in (tmp_path, excluded):
+        (folder / "MELOSYS-1_x.md").write_text(f"/person/{FNR}", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["x", "--path", str(tmp_path), "--apply"])
+    sanitize_jira_files.main()
+    for folder in (tmp_path, excluded):
+        assert (folder / "MELOSYS-1_x.md").read_text(encoding="utf-8") == f"/person/{MASK}"
+
+
+def test_the_script_fails_when_a_file_cannot_be_read(tmp_path):
+    """The caller stops on the exit code, so an unread file must not pass as clean."""
+    (tmp_path / "a.md").write_bytes(b"\xff\xfe\xff")
+    (tmp_path / "b.md").write_text(FNR, encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, sanitize_jira_files.__file__, "--path", str(tmp_path), "--apply"],
+        capture_output=True, text=True)
+    assert run.returncode == 1
+    assert (tmp_path / "b.md").read_text(encoding="utf-8") == MASK
+    assert FNR not in run.stdout + run.stderr

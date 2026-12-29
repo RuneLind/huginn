@@ -509,7 +509,8 @@ class JiraFetcher:
             updated = fields.get('updated', '')
             epic_link, epic_summary = self._extract_epic(fields, epic_info)
 
-            safe_title = self.sanitize_filename(summary)
+            # Washed first: the filename becomes the document id.
+            safe_title = self.sanitize_filename(sanitizer.sanitize(summary).sanitized_text)
             filename = f"{issue_key}_{safe_title}.md"
 
             # Drop any stale file for this issue under a previous title so the
@@ -581,7 +582,8 @@ class JiraFetcher:
             epic_json.mkdir(exist_ok=True)
             epic_md.mkdir(exist_ok=True)
 
-            safe_title = self.sanitize_filename(summary)
+            # Washed first: the filename becomes the document id.
+            safe_title = self.sanitize_filename(sanitizer.sanitize(summary).sanitized_text)
             filename = f"{issue_key}_{safe_title}"
 
             # Save JSON

@@ -74,9 +74,9 @@ class Finding:
 
 
 # ``shape`` (letters -> x, digits -> 9) is the alias registry's, re-exported for
-# the callers that import it from here. PiiSanitizer's own ``matched_text`` for a
-# personnummer keeps the six birth-date digits readable, which is fine for its
-# local ingest log and not fine for a gate report that gets pasted somewhere.
+# the callers that import it from here. A personnummer has PiiSanitizer's mask as
+# its shape. That class also reports categories this gate does not know
+# (synthetic numbers, birth dates an earlier wash left); `detect` drops them.
 __all__ = ["ADVISORY_CATEGORIES", "ALL_CATEGORIES", "BLOCKING_CATEGORIES",
            "Finding", "SensitivityScanner", "shape"]
 
