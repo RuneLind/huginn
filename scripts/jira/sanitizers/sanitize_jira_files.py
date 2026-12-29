@@ -26,6 +26,8 @@ import argparse
 import json
 import logging
 import os
+import re
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -49,6 +51,9 @@ def scan_directory(
     """
     stats = {
         "files_scanned": 0,
+        "files_unreadable": 0,
+        "files_unwritable": 0,
+        "names_with_a_number": 0,
         "files_with_pii": 0,
         "files_modified": 0,
         "total_findings": 0,
@@ -58,16 +63,25 @@ def scan_directory(
 
     md_files = sorted(base_path.rglob("*.md"))
     total = len(md_files)
+    name_washer = PiiSanitizer(redact_emails=False, redact_passwords=False)
 
     for i, md_file in enumerate(md_files, 1):
         try:
             original = md_file.read_text(encoding="utf-8")
         except Exception as e:
-            logger.warning(f"Could not read {md_file}: {e}")
+            # Not the exception text or the path: both can quote the content.
+            logger.error(f"Could not read file {i} of {total}: {type(e).__name__}")
+            stats["files_unreadable"] += 1
             continue
 
         stats["files_scanned"] += 1
         result = sanitizer.sanitize(original)
+        # A filename has "_" where the title had a space or a hyphen.
+        path_result = name_washer.sanitize(re.sub(
+            r"(?<!\d)(\d{6})_(\d{5})(?!\d)", r"\1 \2", str(md_file.relative_to(base_path))))
+        if path_result.has_pii:
+            stats["names_with_a_number"] += 1
+            logger.error(f"A number in the path: {path_result.sanitized_text}")
 
         if not result.has_pii:
             continue
@@ -75,9 +89,8 @@ def scan_directory(
         stats["files_with_pii"] += 1
         stats["total_findings"] += len(result.findings)
 
-        rel_path = str(md_file.relative_to(base_path))
         file_entry = {
-            "file": rel_path,
+            "file": path_result.sanitized_text,
             "findings": [],
         }
 
@@ -93,11 +106,19 @@ def scan_directory(
         stats["affected_files"].append(file_entry)
 
         if apply and result.changed:
-            # Preserve file mtime (critical for incremental update cutoff)
-            stat = md_file.stat()
-            md_file.write_text(result.sanitized_text, encoding="utf-8")
-            os.utime(md_file, (stat.st_atime, stat.st_mtime))
-            stats["files_modified"] += 1
+            # Written beside the original and moved over it, so a full disk does
+            # not leave the file empty. copystat keeps the mtime (critical for
+            # the incremental update cutoff).
+            temp_file = md_file.with_name(md_file.name + ".tmp")
+            try:
+                temp_file.write_text(result.sanitized_text, encoding="utf-8")
+                shutil.copystat(md_file, temp_file)
+                os.replace(temp_file, md_file)
+                stats["files_modified"] += 1
+            except OSError as e:
+                temp_file.unlink(missing_ok=True)
+                logger.error(f"Could not write {path_result.sanitized_text}: {type(e).__name__}")
+                stats["files_unwritable"] += 1
 
         if i % 500 == 0:
             logger.info(f"  Progress: {i}/{total} files scanned...")
@@ -116,6 +137,7 @@ def print_report(stats: dict, apply: bool):
     if apply:
         print(f"  Files modified:   {stats['files_modified']}")
     print(f"  Total findings:   {stats['total_findings']}")
+    print(f"  Numbers in paths: {stats['names_with_a_number']}")
     print()
 
     if stats["findings_by_category"]:
@@ -154,6 +176,7 @@ def write_findings_log(stats: dict, log_path: Path, apply: bool):
         "files_with_pii": stats["files_with_pii"],
         "files_modified": stats.get("files_modified", 0),
         "total_findings": stats["total_findings"],
+        "names_with_a_number": stats["names_with_a_number"],
         "findings_by_category": stats["findings_by_category"],
         "affected_files": [
             {
@@ -213,6 +236,12 @@ def main():
 
     if args.report:
         write_findings_log(stats, Path(args.report), apply=args.apply)
+
+    not_washed = stats["files_unreadable"] + stats["files_unwritable"]
+    if not_washed or stats["names_with_a_number"]:
+        logger.error(f"{not_washed} file(s) were not washed, "
+                     f"{stats['names_with_a_number']} have a number in the path: rename them")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

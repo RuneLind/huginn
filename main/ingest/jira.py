@@ -168,7 +168,9 @@ def ingest_jira(req: JiraIngestRequest, *, sources_path: str) -> dict:
         filepath = existing_filepath
         filename = os.path.basename(filepath)
     else:
-        safe_title = re.sub(r'[<>:"/\\|?*]', '', summary_text)
+        # Washed first: the filename becomes the document id.
+        safe_title = _pii_sanitizer.sanitize(summary_text).sanitized_text
+        safe_title = re.sub(r'[<>:"/\\|?*]', '', safe_title)
         safe_title = re.sub(r'[-\s]+', '_', safe_title)[:100].strip('_')
         filename = f"{req.issueKey}_{safe_title}.md"
         filepath = os.path.join(sources_path, filename)

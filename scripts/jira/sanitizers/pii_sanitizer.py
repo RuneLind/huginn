@@ -3,7 +3,8 @@ PII Sanitizer for Jira issue content.
 
 Detects and redacts personally identifiable information (PII) from text,
 focused on Norwegian data:
-  - Fødselsnummer / D-nummer (11-digit Norwegian national IDs)
+  - Fødselsnummer / D-nummer (11-digit Norwegian national IDs), also those made
+    for test persons
   - Email addresses
   - Plaintext passwords
 
@@ -22,13 +23,14 @@ Usage:
 
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Optional
 
 
 @dataclass
 class PiiFinding:
     """A single PII detection."""
-    category: str          # "personnummer", "email", "password"
+    category: str          # "personnummer", "synthetic-personnummer", "personnummer-remnant", "email", "password"
     matched_text: str      # Redacted form of the match (never contains raw PII)
     redacted_text: str     # What it was replaced with (same as matched_text)
     line_number: int       # 1-based line number in the text
@@ -47,11 +49,29 @@ class SanitizeResult:
         return len(self.findings) > 0
 
 
-# Norwegian personnummer (fnr/dnr) validation
-# Format: DDMMYY + IIIKK (11 digits total)
-# D-nummer: first digit +4 (day 41-71)
-# Negative lookbehind rejects digits preceded by / or # (URL paths, GitHub run IDs)
-_FNR_PATTERN = re.compile(r'(?<![/#])(?<!\d)\b(\d{11})\b(?!\d)')
+# Same candidates as navikt/fnr-guard: six digits, at most one separator, five
+# digits. A slash before it does not clear a number: a person's page is linked
+# as `/person/<number>`. _find_numbers leaves out the ids below, because the
+# date and check digits let about 1 in 100 random ids through.
+_FNR_PATTERN = re.compile(r'(?<!\d)(\d{6})[ \u00a0.-]?(\d{5})(?!\d)')
+
+# What this sanitizer wrote before it masked the whole number: the birth date.
+# Up to three more stars are bold or italics; a masked card number has six stars
+# and then digits.
+_FNR_REMNANT_PATTERN = re.compile(r'(?<!\d)\d{6}\*{5}(?=\*{0,3}(?![\d*]))')
+
+# The id of a run, job, check or artifact in a GitHub URL. The same id elsewhere
+# in the text, such as in the link text, is left alone too.
+_GITHUB_URL_PATTERN = re.compile(r'https?://(?:api\.)?github\.com/[^\s<>()\[\]"\']+')
+_GITHUB_ID_PATTERN = re.compile(
+    r'(?:/(?:runs|jobs?|artifacts|checks)/|#summary-|[?&]check_run_id=)(\d+)')
+
+# A UUID, or a hex id of 20 characters or more (commit, Notion page).
+_HEX_ID_PATTERN = re.compile(
+    r'(?<![0-9A-Za-z])(?:0x)?(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    r'|[0-9a-f]{20,})(?![0-9A-Za-z])', re.IGNORECASE)
+
+_FNR_MASK = "<redacted-personnummer>"
 
 # Email pattern — exclude file-like references (e.g. Foo@file.xsl)
 _EMAIL_PATTERN = re.compile(
@@ -66,50 +86,48 @@ _PASSWORD_PATTERN = re.compile(
 )
 
 
-def _is_plausible_fnr(digits: str) -> bool:
-    """Check if 11 digits could be a Norwegian fødselsnummer or D-nummer.
+def _fnr_category(digits: str) -> Optional[str]:
+    """Category of a valid 11-digit identity number, or None.
 
-    Uses date validation and mod-11 checksum to filter out
-    obviously non-personnummer numbers like GitHub run IDs, timestamps, etc.
+    Port of idnr() in navikt/fnrvalidator, as fnr-guard uses it. "personnummer"
+    is a fødselsnummer or D-nummer. "synthetic-personnummer" has 40 (Dolly) or
+    80 (Tenor) added to the month. It is a category of its own because the
+    sensitivity gate blocks on "personnummer", while the wash masks both: a real
+    H-nummer also has month + 40.
     """
-    if len(digits) != 11:
-        return False
-
     d = [int(c) for c in digits]
 
-    day = int(digits[0:2])
-    month = int(digits[2:4])
+    # Remainder 0 is today's rule; 1-3 are also valid from 2032.
+    k1_sum = sum(a * b for a, b in zip((3, 7, 6, 1, 8, 9, 4, 5, 2, 1), d))
+    k2_sum = sum(a * b for a, b in zip((5, 4, 3, 2, 7, 6, 5, 4, 3, 2, 1), d))
+    if k1_sum % 11 > 3 or k2_sum % 11 != 0:
+        return None
 
-    # D-nummer: first digit has 4 added (day range 41-71)
-    if day > 40:
-        day -= 40
-
-    if day < 1 or day > 31:
-        return False
-    if month < 1 or month > 12:
-        return False
-
-    # Mod-11 checksum validation (kontrollsiffer)
-    w1 = [3, 7, 6, 1, 8, 9, 4, 5, 2]
-    k1 = 11 - (sum(d[i] * w1[i] for i in range(9)) % 11)
-    if k1 == 11:
-        k1 = 0
-    if k1 == 10 or k1 != d[9]:
-        return False
-
-    w2 = [5, 4, 3, 2, 7, 6, 5, 4, 3, 2]
-    k2 = 11 - (sum(d[i] * w2[i] for i in range(10)) % 11)
-    if k2 == 11:
-        k2 = 0
-    if k2 == 10 or k2 != d[10]:
-        return False
-
-    return True
+    day, month, year = int(digits[0:2]), int(digits[2:4]), int(digits[4:6])
+    synthetic = month > 40
+    try:
+        # Two digits do not give the century; only 29 February depends on it,
+        # and 2000 + year is a leap year whenever some century's is.
+        date(2000 + year, month % 40, day - 40 if day > 40 else day)
+    except ValueError:
+        return None
+    return "synthetic-personnummer" if synthetic else "personnummer"
 
 
-def _redact_fnr(digits: str) -> str:
-    """Redact a personnummer, keeping first 6 digits (birthdate) visible."""
-    return digits[:6] + "*****"
+def _find_numbers(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, category) of each number to mask, in text order."""
+    found = [(m.start(), m.end(), category) for m in _FNR_PATTERN.finditer(text)
+             if (category := _fnr_category(m.group(1) + m.group(2)))]
+    if found:
+        github_ids = {i for url in _GITHUB_URL_PATTERN.findall(text)
+                      for i in _GITHUB_ID_PATTERN.findall(url)}
+        hex_ids = [m.span() for m in _HEX_ID_PATTERN.finditer(text)]
+        found = [(start, end, category) for start, end, category in found
+                 if text[start:end] not in github_ids
+                 and not any(a <= start and end <= b for a, b in hex_ids)]
+    found += [(m.start(), m.end(), "personnummer-remnant")
+              for m in _FNR_REMNANT_PATTERN.finditer(text)]
+    return sorted(found)
 
 
 def _make_context(redacted: str, line_number: int) -> str:
@@ -175,18 +193,15 @@ class PiiSanitizer:
             return lo + 1
 
         if self.redact_personnummer:
-            for m in _FNR_PATTERN.finditer(text):
-                digits = m.group(1)
-                if _is_plausible_fnr(digits):
-                    redacted = _redact_fnr(digits)
-                    line_num = _line_of(m.start())
-                    findings.append(PiiFinding(
-                        category="personnummer",
-                        matched_text=redacted,
-                        redacted_text=redacted,
-                        line_number=line_num,
-                        context=_make_context(redacted, line_num),
-                    ))
+            for start, _end, category in _find_numbers(text):
+                line_num = _line_of(start)
+                findings.append(PiiFinding(
+                    category=category,
+                    matched_text=_FNR_MASK,
+                    redacted_text=_FNR_MASK,
+                    line_number=line_num,
+                    context=_make_context(_FNR_MASK, line_num),
+                ))
 
         if self.redact_emails:
             for m in _EMAIL_PATTERN.finditer(text):
@@ -230,12 +245,8 @@ class PiiSanitizer:
             text = _PASSWORD_PATTERN.sub(_replace_password, text)
 
         if self.redact_personnummer:
-            def _replace_fnr(m: re.Match) -> str:
-                digits = m.group(1)
-                if _is_plausible_fnr(digits):
-                    return _redact_fnr(digits)
-                return digits
-            text = _FNR_PATTERN.sub(_replace_fnr, text)
+            for start, end, _category in reversed(_find_numbers(text)):
+                text = text[:start] + _FNR_MASK + text[end:]
 
         if self.redact_emails:
             def _replace_email(m: re.Match) -> str:

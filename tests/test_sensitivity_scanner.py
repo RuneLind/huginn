@@ -139,16 +139,14 @@ def test_ident_exceptions_are_honoured():
 # --- the invariants ---------------------------------------------------------
 
 def test_no_finding_carries_the_matched_text(scanner):
-    """Shapes only. PiiSanitizer's own `matched_text` keeps the six birth-date
-    digits of a fødselsnummer readable, which is fine for its ingest log and not
-    fine for something pasted into a PR."""
+    """Shapes only: a finding is pasted into PRs."""
     text = (f"Fødselsnummer: 01010100050, orgnr {VALID_ORGNR}, "
             f"api_key = A1b2C3d4E5f6G7h8J9k0L1m2")
     # Spelled out rather than asserted by rule: "no digit other than 9" is
     # satisfied by the empty string, by a shape the masking dropped characters
     # from, and by anything the detector simply stopped finding.
     assert [(f.category, f.shape) for f in scanner.detect(text)] == [
-        ("personnummer", "999999*****"),
+        ("personnummer", "<xxxxxxxx-xxxxxxxxxxxx>"),
         ("organisasjonsnummer", "999999999"),
         ("credential", "xxx_xxx = x9x9x9x9x9x9x9x9x9x9x9x9"),
     ]
