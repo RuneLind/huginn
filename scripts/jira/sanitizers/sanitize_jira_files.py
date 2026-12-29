@@ -26,6 +26,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 from datetime import datetime
@@ -75,10 +76,12 @@ def scan_directory(
 
         stats["files_scanned"] += 1
         result = sanitizer.sanitize(original)
-        path_result = name_washer.sanitize(str(md_file.relative_to(base_path)))
+        # A filename has "_" where the title had a space or a hyphen.
+        path_result = name_washer.sanitize(re.sub(
+            r"(?<!\d)(\d{6})_(\d{5})(?!\d)", r"\1 \2", str(md_file.relative_to(base_path))))
         if path_result.has_pii:
             stats["names_with_a_number"] += 1
-            logger.error(f"A number in the filename: {path_result.sanitized_text}")
+            logger.error(f"A number in the path: {path_result.sanitized_text}")
 
         if not result.has_pii:
             continue
@@ -134,6 +137,7 @@ def print_report(stats: dict, apply: bool):
     if apply:
         print(f"  Files modified:   {stats['files_modified']}")
     print(f"  Total findings:   {stats['total_findings']}")
+    print(f"  Numbers in paths: {stats['names_with_a_number']}")
     print()
 
     if stats["findings_by_category"]:
@@ -172,6 +176,7 @@ def write_findings_log(stats: dict, log_path: Path, apply: bool):
         "files_with_pii": stats["files_with_pii"],
         "files_modified": stats.get("files_modified", 0),
         "total_findings": stats["total_findings"],
+        "names_with_a_number": stats["names_with_a_number"],
         "findings_by_category": stats["findings_by_category"],
         "affected_files": [
             {
@@ -235,7 +240,7 @@ def main():
     not_washed = stats["files_unreadable"] + stats["files_unwritable"]
     if not_washed or stats["names_with_a_number"]:
         logger.error(f"{not_washed} file(s) were not washed, "
-                     f"{stats['names_with_a_number']} have a number in the filename: rename them")
+                     f"{stats['names_with_a_number']} have a number in the path: rename them")
         sys.exit(1)
 
 

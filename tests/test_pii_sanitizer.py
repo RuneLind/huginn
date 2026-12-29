@@ -4,6 +4,7 @@ Numbers are computed, never written out: a literal here would be an 11-digit
 number with valid check digits in a public repo.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -97,8 +98,16 @@ RUN_URL = "https://github.com/navikt/x/actions/runs/"
     RUN_URL + FNR,
     f"[{FNR}]({RUN_URL}{FNR}/attempts/2)",                     # the link text too
     f"{RUN_URL}123/job/{FNR}?pr=4",
+    f"{RUN_URL}123/attempts/2/job/{FNR}",
+    f"{RUN_URL}123#summary-{FNR}",
+    f"{RUN_URL}123/artifacts/{FNR}",
+    f"https://api.github.com/repos/navikt/x/actions/jobs/{FNR}/logs",
+    f"https://github.com/navikt/x/runs/{FNR}?check_suite_focus=true",
+    f"https://github.com/navikt/x/commit/abc/checks/{FNR}",
+    f"https://github.com/navikt/x/pull/1/checks?check_run_id={FNR}",
     f"https://www.notion.so/side-{'ab' * 5}{FNR}{'c' * 11}",   # 32 hex characters
-    f"0a1b2c3d-0a1b-4c3d-8a1b-f{FNR}",                         # UUID
+    f"0A1B2C3D-0A1B-4C3D-8A1B-F{FNR}",                         # UUID
+    f"0x{FNR}{'a' * 9}",                                       # 20 characters
 ])
 def test_an_id_that_happens_to_have_valid_check_digits_is_left_alone(text):
     assert _wash(text) == text
@@ -110,18 +119,33 @@ def test_a_run_link_does_not_shield_another_number():
     assert _wash(f"{RUN_URL}{FNR} for {other}") == f"{RUN_URL}{FNR} for {MASK}"
 
 
-@pytest.mark.parametrize("text", [f"abc{FNR}", f"{FNR}abc", f"person-{FNR}-a"])
-def test_a_few_letters_beside_a_number_do_not_make_it_an_id(text):
-    assert _wash(text) == text.replace(FNR, MASK)
+@pytest.mark.parametrize("text", [
+    f"abc{FNR}", f"{FNR}abc", f"person-{FNR}-a",
+    f"{FNR}{'a' * 8}",                                         # 19 hex characters
+    f"g{FNR}{'a' * 9}", f"{FNR}{'a' * 9}g",                    # not hex throughout
+    f"{'a' * 20} {FNR}",                                       # beside a hex id
+    f"{'a' * 14}{FNR[:6]} {FNR[6:]}",                          # half inside one
+    f"https://github.com/navikt/x/blob/main/{FNR}.json",
+    f"https://github.com/navikt/x/issues?q={FNR}",
+    f"https://sak.example/runs/{FNR}",
+])
+def test_a_number_that_only_resembles_an_id_is_masked(text):
+    assert _wash(text) == text.replace(FNR, MASK).replace(f"{FNR[:6]} {FNR[6:]}", MASK)
 
 
-@pytest.mark.parametrize("stars", ["*", "**"])
+@pytest.mark.parametrize("stars", ["*", "**", "***"])
 def test_a_birth_date_in_bold_or_italics_is_masked(stars):
     assert _wash(f"{stars}{FNR[:6]}*****{stars}") == f"{stars}{MASK}{stars}"
 
 
+@pytest.mark.parametrize("text", ["123456******1234", "123456**********", "1234567*****"])
+def test_other_masked_numbers_are_left_alone(text):
+    assert _wash(text) == text
+
+
 def test_washing_twice_changes_nothing_more():
-    once = _wash(f"a {FNR} b {FNR[:6]}***** c")
+    once = _wash(f"a {FNR[:6]}***** b {FNR} c {FNR[:6]}***** d")
+    assert once == f"a {MASK} b {MASK} c {MASK} d"
     assert _wash(once) == once
     assert not PiiSanitizer().detect(once)
 
@@ -197,18 +221,27 @@ def test_the_script_fails_when_a_file_cannot_be_read(tmp_path):
 
 
 @pytest.mark.parametrize("mode", [[], ["--apply"]])
-def test_the_script_fails_on_a_number_in_a_filename_and_never_prints_it(tmp_path, mode):
-    """The filename is the document id, and the wash does not rename files."""
+@pytest.mark.parametrize("body", [f"tekst {FNR}", "ren tekst"])
+@pytest.mark.parametrize("name", [
+    f"MELOSYS-1_sak_{FNR}.md",
+    f"MELOSYS-1_sak_{FNR[:6]}_{FNR[6:]}.md",    # what sanitize_filename makes of a space
+    f"epos_{FNR}/MELOSYS-1.md",
+])
+def test_the_script_fails_on_a_number_in_a_path_and_never_prints_it(tmp_path, mode, body, name):
+    """The path is the document id, and the wash does not rename files."""
     source, report = tmp_path / "source", tmp_path / "report.jsonl"
-    source.mkdir()
-    (source / f"MELOSYS-1_sak_{FNR}.md").write_text(f"tekst {FNR}", encoding="utf-8")
+    (source / name).parent.mkdir(parents=True)
+    (source / name).write_text(body, encoding="utf-8")
     run = subprocess.run(
         [sys.executable, sanitize_jira_files.__file__, "--path", str(source),
          "--report", str(report), *mode],
         capture_output=True, text=True)
     assert run.returncode == 1
-    assert "MELOSYS-1_sak_" + MASK in run.stdout
-    assert FNR not in run.stdout + run.stderr + report.read_text(encoding="utf-8")
+    assert name.replace(FNR, MASK).replace(f"{FNR[:6]}_{FNR[6:]}", MASK) in run.stderr
+    output = run.stdout + run.stderr + report.read_text(encoding="utf-8")
+    assert FNR[6:] not in output
+    assert "Numbers in paths: 1" in run.stdout
+    assert json.loads(report.read_text(encoding="utf-8"))["names_with_a_number"] == 1
 
 
 def test_a_failed_write_keeps_the_original_and_goes_on(tmp_path, monkeypatch):

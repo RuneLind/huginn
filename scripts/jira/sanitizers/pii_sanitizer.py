@@ -56,15 +56,19 @@ class SanitizeResult:
 _FNR_PATTERN = re.compile(r'(?<!\d)(\d{6})[ \u00a0.-]?(\d{5})(?!\d)')
 
 # What this sanitizer wrote before it masked the whole number: the birth date.
-_FNR_REMNANT_PATTERN = re.compile(r'(?<!\d)\d{6}\*{5}')
+# Up to three more stars are bold or italics; a masked card number has six stars
+# and then digits.
+_FNR_REMNANT_PATTERN = re.compile(r'(?<!\d)\d{6}\*{5}(?=\*{0,3}(?![\d*]))')
 
-# A GitHub Actions run or job id in its URL. The same id elsewhere in the text,
-# such as in the link text, is left alone too.
-_RUN_URL_PATTERN = re.compile(r'/actions/runs/(\d+)(?:/job/(\d+))?')
+# The id of a run, job, check or artifact in a GitHub URL. The same id elsewhere
+# in the text, such as in the link text, is left alone too.
+_GITHUB_URL_PATTERN = re.compile(r'https?://(?:api\.)?github\.com/[^\s<>()\[\]"\']+')
+_GITHUB_ID_PATTERN = re.compile(
+    r'(?:/(?:runs|jobs?|artifacts|checks)/|#summary-|[?&]check_run_id=)(\d+)')
 
 # A UUID, or a hex id of 20 characters or more (commit, Notion page).
 _HEX_ID_PATTERN = re.compile(
-    r'(?<![0-9A-Za-z])(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    r'(?<![0-9A-Za-z])(?:0x)?(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
     r'|[0-9a-f]{20,})(?![0-9A-Za-z])', re.IGNORECASE)
 
 _FNR_MASK = "<redacted-personnummer>"
@@ -115,10 +119,11 @@ def _find_numbers(text: str) -> list[tuple[int, int, str]]:
     found = [(m.start(), m.end(), category) for m in _FNR_PATTERN.finditer(text)
              if (category := _fnr_category(m.group(1) + m.group(2)))]
     if found:
-        run_ids = {i for m in _RUN_URL_PATTERN.finditer(text) for i in m.groups()}
+        github_ids = {i for url in _GITHUB_URL_PATTERN.findall(text)
+                      for i in _GITHUB_ID_PATTERN.findall(url)}
         hex_ids = [m.span() for m in _HEX_ID_PATTERN.finditer(text)]
         found = [(start, end, category) for start, end, category in found
-                 if text[start:end] not in run_ids
+                 if text[start:end] not in github_ids
                  and not any(a <= start and end <= b for a, b in hex_ids)]
     found += [(m.start(), m.end(), "personnummer-remnant")
               for m in _FNR_REMNANT_PATTERN.finditer(text)]
