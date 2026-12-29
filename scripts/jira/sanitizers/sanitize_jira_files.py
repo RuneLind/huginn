@@ -50,6 +50,7 @@ def scan_directory(
     stats = {
         "files_scanned": 0,
         "files_unreadable": 0,
+        "names_with_a_number": 0,
         "files_with_pii": 0,
         "files_modified": 0,
         "total_findings": 0,
@@ -59,6 +60,7 @@ def scan_directory(
 
     md_files = sorted(base_path.rglob("*.md"))
     total = len(md_files)
+    name_washer = PiiSanitizer(redact_emails=False, redact_passwords=False)
 
     for i, md_file in enumerate(md_files, 1):
         try:
@@ -71,6 +73,10 @@ def scan_directory(
 
         stats["files_scanned"] += 1
         result = sanitizer.sanitize(original)
+        path_result = name_washer.sanitize(str(md_file.relative_to(base_path)))
+        if path_result.has_pii:
+            stats["names_with_a_number"] += 1
+            logger.error(f"A number in the filename: {path_result.sanitized_text}")
 
         if not result.has_pii:
             continue
@@ -78,9 +84,8 @@ def scan_directory(
         stats["files_with_pii"] += 1
         stats["total_findings"] += len(result.findings)
 
-        rel_path = str(md_file.relative_to(base_path))
         file_entry = {
-            "file": rel_path,
+            "file": path_result.sanitized_text,
             "findings": [],
         }
 
@@ -217,8 +222,9 @@ def main():
     if args.report:
         write_findings_log(stats, Path(args.report), apply=args.apply)
 
-    if stats["files_unreadable"]:
-        logger.error(f"{stats['files_unreadable']} file(s) were not washed")
+    if stats["files_unreadable"] or stats["names_with_a_number"]:
+        logger.error(f"{stats['files_unreadable']} file(s) were not washed, "
+                     f"{stats['names_with_a_number']} have a number in the filename: rename them")
         sys.exit(1)
 
 

@@ -88,6 +88,36 @@ def test_other_numbers_are_left_alone(text):
     assert _wash(text) == text
 
 
+RUN_URL = "https://github.com/navikt/x/actions/runs/"
+
+
+@pytest.mark.parametrize("text", [
+    RUN_URL + FNR,
+    f"[{FNR}]({RUN_URL}{FNR}/attempts/2)",                     # the link text too
+    f"{RUN_URL}123/job/{FNR}?pr=4",
+    f"https://www.notion.so/side-{'ab' * 5}{FNR}{'c' * 11}",   # 32 hex characters
+    f"0a1b2c3d-0a1b-4c3d-8a1b-f{FNR}",                         # UUID
+])
+def test_an_id_that_happens_to_have_valid_check_digits_is_left_alone(text):
+    assert _wash(text) == text
+    assert not PiiSanitizer().detect(text)
+
+
+def test_a_run_link_does_not_shield_another_number():
+    other = _number(11, 2, 81)
+    assert _wash(f"{RUN_URL}{FNR} for {other}") == f"{RUN_URL}{FNR} for {MASK}"
+
+
+@pytest.mark.parametrize("text", [f"abc{FNR}", f"{FNR}abc", f"person-{FNR}-a"])
+def test_a_few_letters_beside_a_number_do_not_make_it_an_id(text):
+    assert _wash(text) == text.replace(FNR, MASK)
+
+
+@pytest.mark.parametrize("stars", ["*", "**"])
+def test_a_birth_date_in_bold_or_italics_is_masked(stars):
+    assert _wash(f"{stars}{FNR[:6]}*****{stars}") == f"{stars}{MASK}{stars}"
+
+
 def test_washing_twice_changes_nothing_more():
     once = _wash(f"a {FNR} b {FNR[:6]}***** c")
     assert _wash(once) == once
@@ -140,3 +170,18 @@ def test_the_script_fails_when_a_file_cannot_be_read(tmp_path):
     assert run.returncode == 1
     assert (tmp_path / "b.md").read_text(encoding="utf-8") == MASK
     assert FNR not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("mode", [[], ["--apply"]])
+def test_the_script_fails_on_a_number_in_a_filename_and_never_prints_it(tmp_path, mode):
+    """The filename is the document id, and the wash does not rename files."""
+    source, report = tmp_path / "source", tmp_path / "report.jsonl"
+    source.mkdir()
+    (source / f"MELOSYS-1_sak_{FNR}.md").write_text(f"tekst {FNR}", encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, sanitize_jira_files.__file__, "--path", str(source),
+         "--report", str(report), *mode],
+        capture_output=True, text=True)
+    assert run.returncode == 1
+    assert "MELOSYS-1_sak_" + MASK in run.stdout
+    assert FNR not in run.stdout + run.stderr + report.read_text(encoding="utf-8")

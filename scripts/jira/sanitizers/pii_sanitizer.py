@@ -50,13 +50,22 @@ class SanitizeResult:
 
 
 # Same candidates as navikt/fnr-guard: six digits, at most one separator, five
-# digits. What stands before the number does not matter: a person's page is
-# linked as `/person/<number>`, and the date and check digits already sort out
-# run ids in URLs.
+# digits. A slash before it does not clear a number: a person's page is linked
+# as `/person/<number>`. _find_numbers leaves out the ids below, because the
+# date and check digits let about 1 in 100 random ids through.
 _FNR_PATTERN = re.compile(r'(?<!\d)(\d{6})[ \u00a0.-]?(\d{5})(?!\d)')
 
 # What this sanitizer wrote before it masked the whole number: the birth date.
-_FNR_REMNANT_PATTERN = re.compile(r'(?<!\d)\d{6}\*{5}(?!\*)')
+_FNR_REMNANT_PATTERN = re.compile(r'(?<!\d)\d{6}\*{5}')
+
+# A GitHub Actions run or job id in its URL. The same id elsewhere in the text,
+# such as in the link text, is left alone too.
+_RUN_URL_PATTERN = re.compile(r'/actions/runs/(\d+)(?:/job/(\d+))?')
+
+# A UUID, or a hex id of 20 characters or more (commit, Notion page).
+_HEX_ID_PATTERN = re.compile(
+    r'(?<![0-9A-Za-z])(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    r'|[0-9a-f]{20,})(?![0-9A-Za-z])', re.IGNORECASE)
 
 _FNR_MASK = "<redacted-personnummer>"
 
@@ -99,6 +108,21 @@ def _fnr_category(digits: str) -> Optional[str]:
     except ValueError:
         return None
     return "synthetic-personnummer" if synthetic else "personnummer"
+
+
+def _find_numbers(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, category) of each number to mask, in text order."""
+    found = [(m.start(), m.end(), category) for m in _FNR_PATTERN.finditer(text)
+             if (category := _fnr_category(m.group(1) + m.group(2)))]
+    if found:
+        run_ids = {i for m in _RUN_URL_PATTERN.finditer(text) for i in m.groups()}
+        hex_ids = [m.span() for m in _HEX_ID_PATTERN.finditer(text)]
+        found = [(start, end, category) for start, end, category in found
+                 if text[start:end] not in run_ids
+                 and not any(a <= start and end <= b for a, b in hex_ids)]
+    found += [(m.start(), m.end(), "personnummer-remnant")
+              for m in _FNR_REMNANT_PATTERN.finditer(text)]
+    return sorted(found)
 
 
 def _make_context(redacted: str, line_number: int) -> str:
@@ -164,14 +188,8 @@ class PiiSanitizer:
             return lo + 1
 
         if self.redact_personnummer:
-            matches = [(m, _fnr_category(m.group(1) + m.group(2)))
-                       for m in _FNR_PATTERN.finditer(text)]
-            matches += [(m, "personnummer-remnant")
-                        for m in _FNR_REMNANT_PATTERN.finditer(text)]
-            for m, category in matches:
-                if category is None:
-                    continue
-                line_num = _line_of(m.start())
+            for start, _end, category in _find_numbers(text):
+                line_num = _line_of(start)
                 findings.append(PiiFinding(
                     category=category,
                     matched_text=_FNR_MASK,
@@ -222,10 +240,8 @@ class PiiSanitizer:
             text = _PASSWORD_PATTERN.sub(_replace_password, text)
 
         if self.redact_personnummer:
-            def _replace_fnr(m: re.Match) -> str:
-                return _FNR_MASK if _fnr_category(m.group(1) + m.group(2)) else m.group(0)
-            text = _FNR_PATTERN.sub(_replace_fnr, text)
-            text = _FNR_REMNANT_PATTERN.sub(_FNR_MASK, text)
+            for start, end, _category in reversed(_find_numbers(text)):
+                text = text[:start] + _FNR_MASK + text[end:]
 
         if self.redact_emails:
             def _replace_email(m: re.Match) -> str:
