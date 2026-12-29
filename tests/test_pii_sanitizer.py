@@ -4,8 +4,10 @@ Numbers are computed, never written out: a literal here would be an 11-digit
 number with valid check digits in a public repo.
 """
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -147,30 +149,26 @@ def test_the_ingest_route_washes_the_title_in_the_filename(tmp_path):
     assert [f.name for f in tmp_path.iterdir()] == ["MELOSYS-1_Feil_for_redacted_personnummer.md"]
 
 
-def test_the_ingest_route_renames_an_old_file_with_a_number_in_its_name(tmp_path):
+def test_the_ingest_route_never_renames_or_deletes_a_file(tmp_path):
+    """A new name is a new document id. The batch script reports a bad name."""
     old = tmp_path / f"MELOSYS-1_Feil_for_{FNR}.md"
     old.write_text("---\nissue_key: MELOSYS-1\n---\n", encoding="utf-8")
-    request = jira_ingest.JiraIngestRequest(issueKey="MELOSYS-1", summary=f"Feil for {FNR}")
-    result = jira_ingest.ingest_jira(request, sources_path=str(tmp_path))
-    assert [f.name for f in tmp_path.iterdir()] == ["MELOSYS-1_Feil_for_redacted_personnummer.md"]
-    assert FNR not in result["file_path"]
-
-
-def test_the_ingest_route_keeps_an_old_name_that_holds_no_number(tmp_path):
-    (tmp_path / "MELOSYS-1_Gammel_tittel.md").write_text(
-        "---\nissue_key: MELOSYS-1\n---\n", encoding="utf-8")
-    request = jira_ingest.JiraIngestRequest(issueKey="MELOSYS-1", summary="Ny tittel")
+    request = jira_ingest.JiraIngestRequest(
+        issueKey="MELOSYS-1", summary="Ny tittel", description="ny tekst")
     jira_ingest.ingest_jira(request, sources_path=str(tmp_path))
-    assert [f.name for f in tmp_path.iterdir()] == ["MELOSYS-1_Gammel_tittel.md"]
+    assert list(tmp_path.iterdir()) == [old]
+    assert "ny tekst" in old.read_text(encoding="utf-8")
 
 
-def test_the_structured_export_washes_the_epic_title_in_the_folder_name(tmp_path):
-    issue = {"key": "MELOSYS-2", "id": "2", "fields": {"summary": "Sak"}}
+def test_the_structured_export_washes_the_epic_title_and_keeps_its_key(tmp_path):
+    """The key must survive a title that starts with an email address."""
+    epics = {"MELOSYS-3": ("MELOSYS-1", f"Epos {FNR}"), "MELOSYS-4": ("MELOSYS-2", "ola@firma.no")}
     fetcher = JiraFetcher("https://jira.example")
-    fetcher._extract_epic = lambda fields, epic_info: ("MELOSYS-1", f"Epos {FNR}")
-    fetcher.save_issues_structured([issue], str(tmp_path), {})
-    folders = {f.name for f in tmp_path.glob("*/*") if f.is_dir()}
-    assert folders == {"MELOSYS_1_Epos_redacted_personnummer"}
+    fetcher._extract_epic = lambda fields, epic_info: epics[fields["summary"]]
+    fetcher.save_issues_structured(
+        [{"key": key, "id": "1", "fields": {"summary": key}} for key in epics], str(tmp_path), {})
+    assert {f.name for f in tmp_path.glob("*/*") if f.is_dir()} == {
+        "MELOSYS_1_Epos_redacted_personnummer", "MELOSYS_2_redacted_email"}
 
 
 # --- the batch script -------------------------------------------------------
@@ -213,15 +211,42 @@ def test_the_script_fails_on_a_number_in_a_filename_and_never_prints_it(tmp_path
     assert FNR not in run.stdout + run.stderr + report.read_text(encoding="utf-8")
 
 
-def test_a_file_that_cannot_be_written_does_not_stop_the_others(tmp_path):
-    locked = tmp_path / "a.md"
-    for path in (locked, tmp_path / "b.md"):
-        path.write_text(FNR, encoding="utf-8")
-    locked.chmod(0o444)
-    run = subprocess.run(
-        [sys.executable, sanitize_jira_files.__file__, "--path", str(tmp_path), "--apply"],
-        capture_output=True, text=True)
-    assert run.returncode == 1
-    assert (tmp_path / "b.md").read_text(encoding="utf-8") == MASK
-    assert "Traceback" not in run.stderr
-    assert "Could not write a.md" in run.stderr
+def test_a_failed_write_keeps_the_original_and_goes_on(tmp_path, monkeypatch):
+    for name in ("a.md", "b.md"):
+        (tmp_path / name).write_text(FNR, encoding="utf-8")
+    real_write = Path.write_text
+
+    def full_disk(self, data, **kwargs):
+        real_write(self, "" if "a.md" in self.name else data, **kwargs)
+        if "a.md" in self.name:
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    stats = sanitize_jira_files.scan_directory(tmp_path, PiiSanitizer(), apply=True)
+    assert {f.name: f.read_text(encoding="utf-8") for f in tmp_path.iterdir()} == \
+        {"a.md": FNR, "b.md": MASK}
+    assert (stats["files_unwritable"], stats["files_modified"]) == (1, 1)
+
+
+def test_the_script_fails_when_a_file_cannot_be_written(tmp_path, monkeypatch):
+    (tmp_path / "a.md").write_text(FNR, encoding="utf-8")
+    monkeypatch.setattr(sanitize_jira_files.os, "replace", _refuse)
+    monkeypatch.setattr(sys, "argv", ["x", "--path", str(tmp_path), "--apply"])
+    with pytest.raises(SystemExit) as stop:
+        sanitize_jira_files.main()
+    assert stop.value.code == 1
+
+
+def _refuse(*_args):
+    raise PermissionError(13, "Permission denied")
+
+
+def test_a_washed_file_keeps_its_mtime_and_mode(tmp_path):
+    """The incremental index update selects files by mtime."""
+    path = tmp_path / "a.md"
+    path.write_text(FNR, encoding="utf-8")
+    path.chmod(0o640)
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    sanitize_jira_files.scan_directory(tmp_path, PiiSanitizer(), apply=True)
+    assert path.read_text(encoding="utf-8") == MASK
+    assert (path.stat().st_mtime, path.stat().st_mode & 0o777) == (1_700_000_000, 0o640)

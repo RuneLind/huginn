@@ -572,8 +572,10 @@ class JiraFetcher:
             epic_link, epic_summary = self._extract_epic(fields, epic_info)
 
             if epic_link:
-                epic_title = f"{epic_link}_{epic_summary}" if epic_summary else epic_link
-                epic_name = self.sanitize_filename(sanitizer.sanitize(epic_title).sanitized_text)
+                # The title is washed alone: joined to the key first, "KEY_ola@firma.no"
+                # reads as one address and the key goes with it.
+                epic_title = sanitizer.sanitize(epic_summary or "").sanitized_text
+                epic_name = self.sanitize_filename(f"{epic_link}_{epic_title}" if epic_title else epic_link)
             else:
                 epic_name = "No_Epic"
             epic_stats[epic_name] = epic_stats.get(epic_name, 0) + 1

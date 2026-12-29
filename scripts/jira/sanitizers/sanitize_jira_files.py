@@ -26,6 +26,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -102,13 +103,17 @@ def scan_directory(
         stats["affected_files"].append(file_entry)
 
         if apply and result.changed:
-            # Preserve file mtime (critical for incremental update cutoff)
+            # Written beside the original and moved over it, so a full disk does
+            # not leave the file empty. copystat keeps the mtime (critical for
+            # the incremental update cutoff).
+            temp_file = md_file.with_name(md_file.name + ".tmp")
             try:
-                stat = md_file.stat()
-                md_file.write_text(result.sanitized_text, encoding="utf-8")
-                os.utime(md_file, (stat.st_atime, stat.st_mtime))
+                temp_file.write_text(result.sanitized_text, encoding="utf-8")
+                shutil.copystat(md_file, temp_file)
+                os.replace(temp_file, md_file)
                 stats["files_modified"] += 1
             except OSError as e:
+                temp_file.unlink(missing_ok=True)
                 logger.error(f"Could not write {path_result.sanitized_text}: {type(e).__name__}")
                 stats["files_unwritable"] += 1
 
