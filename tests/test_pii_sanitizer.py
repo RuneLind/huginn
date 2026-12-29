@@ -147,6 +147,32 @@ def test_the_ingest_route_washes_the_title_in_the_filename(tmp_path):
     assert [f.name for f in tmp_path.iterdir()] == ["MELOSYS-1_Feil_for_redacted_personnummer.md"]
 
 
+def test_the_ingest_route_renames_an_old_file_with_a_number_in_its_name(tmp_path):
+    old = tmp_path / f"MELOSYS-1_Feil_for_{FNR}.md"
+    old.write_text("---\nissue_key: MELOSYS-1\n---\n", encoding="utf-8")
+    request = jira_ingest.JiraIngestRequest(issueKey="MELOSYS-1", summary=f"Feil for {FNR}")
+    result = jira_ingest.ingest_jira(request, sources_path=str(tmp_path))
+    assert [f.name for f in tmp_path.iterdir()] == ["MELOSYS-1_Feil_for_redacted_personnummer.md"]
+    assert FNR not in result["file_path"]
+
+
+def test_the_ingest_route_keeps_an_old_name_that_holds_no_number(tmp_path):
+    (tmp_path / "MELOSYS-1_Gammel_tittel.md").write_text(
+        "---\nissue_key: MELOSYS-1\n---\n", encoding="utf-8")
+    request = jira_ingest.JiraIngestRequest(issueKey="MELOSYS-1", summary="Ny tittel")
+    jira_ingest.ingest_jira(request, sources_path=str(tmp_path))
+    assert [f.name for f in tmp_path.iterdir()] == ["MELOSYS-1_Gammel_tittel.md"]
+
+
+def test_the_structured_export_washes_the_epic_title_in_the_folder_name(tmp_path):
+    issue = {"key": "MELOSYS-2", "id": "2", "fields": {"summary": "Sak"}}
+    fetcher = JiraFetcher("https://jira.example")
+    fetcher._extract_epic = lambda fields, epic_info: ("MELOSYS-1", f"Epos {FNR}")
+    fetcher.save_issues_structured([issue], str(tmp_path), {})
+    folders = {f.name for f in tmp_path.glob("*/*") if f.is_dir()}
+    assert folders == {"MELOSYS_1_Epos_redacted_personnummer"}
+
+
 # --- the batch script -------------------------------------------------------
 
 def test_the_script_washes_the_excluded_folder_too(tmp_path, monkeypatch):
@@ -185,3 +211,17 @@ def test_the_script_fails_on_a_number_in_a_filename_and_never_prints_it(tmp_path
     assert run.returncode == 1
     assert "MELOSYS-1_sak_" + MASK in run.stdout
     assert FNR not in run.stdout + run.stderr + report.read_text(encoding="utf-8")
+
+
+def test_a_file_that_cannot_be_written_does_not_stop_the_others(tmp_path):
+    locked = tmp_path / "a.md"
+    for path in (locked, tmp_path / "b.md"):
+        path.write_text(FNR, encoding="utf-8")
+    locked.chmod(0o444)
+    run = subprocess.run(
+        [sys.executable, sanitize_jira_files.__file__, "--path", str(tmp_path), "--apply"],
+        capture_output=True, text=True)
+    assert run.returncode == 1
+    assert (tmp_path / "b.md").read_text(encoding="utf-8") == MASK
+    assert "Traceback" not in run.stderr
+    assert "Could not write a.md" in run.stderr

@@ -572,7 +572,8 @@ class JiraFetcher:
             epic_link, epic_summary = self._extract_epic(fields, epic_info)
 
             if epic_link:
-                epic_name = self.sanitize_filename(f"{epic_link}_{epic_summary}" if epic_summary else epic_link)
+                epic_title = f"{epic_link}_{epic_summary}" if epic_summary else epic_link
+                epic_name = self.sanitize_filename(sanitizer.sanitize(epic_title).sanitized_text)
             else:
                 epic_name = "No_Epic"
             epic_stats[epic_name] = epic_stats.get(epic_name, 0) + 1

@@ -50,6 +50,7 @@ def scan_directory(
     stats = {
         "files_scanned": 0,
         "files_unreadable": 0,
+        "files_unwritable": 0,
         "names_with_a_number": 0,
         "files_with_pii": 0,
         "files_modified": 0,
@@ -102,10 +103,14 @@ def scan_directory(
 
         if apply and result.changed:
             # Preserve file mtime (critical for incremental update cutoff)
-            stat = md_file.stat()
-            md_file.write_text(result.sanitized_text, encoding="utf-8")
-            os.utime(md_file, (stat.st_atime, stat.st_mtime))
-            stats["files_modified"] += 1
+            try:
+                stat = md_file.stat()
+                md_file.write_text(result.sanitized_text, encoding="utf-8")
+                os.utime(md_file, (stat.st_atime, stat.st_mtime))
+                stats["files_modified"] += 1
+            except OSError as e:
+                logger.error(f"Could not write {path_result.sanitized_text}: {type(e).__name__}")
+                stats["files_unwritable"] += 1
 
         if i % 500 == 0:
             logger.info(f"  Progress: {i}/{total} files scanned...")
@@ -222,8 +227,9 @@ def main():
     if args.report:
         write_findings_log(stats, Path(args.report), apply=args.apply)
 
-    if stats["files_unreadable"] or stats["names_with_a_number"]:
-        logger.error(f"{stats['files_unreadable']} file(s) were not washed, "
+    not_washed = stats["files_unreadable"] + stats["files_unwritable"]
+    if not_washed or stats["names_with_a_number"]:
+        logger.error(f"{not_washed} file(s) were not washed, "
                      f"{stats['names_with_a_number']} have a number in the filename: rename them")
         sys.exit(1)
 

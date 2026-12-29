@@ -163,8 +163,9 @@ def ingest_jira(req: JiraIngestRequest, *, sources_path: str) -> dict:
                     + ", ".join(f"{c}:{n}" for c, n in cats.items()))
         md_content = sanitize_result.sanitized_text
 
-    # Use existing filename if found, otherwise create new one using underscore convention
-    if existing_filepath:
+    # Use the existing filename unless it holds a number, otherwise create a new
+    # one using underscore convention
+    if existing_filepath and not _pii_sanitizer.detect(os.path.basename(existing_filepath)):
         filepath = existing_filepath
         filename = os.path.basename(filepath)
     else:
@@ -177,6 +178,8 @@ def ingest_jira(req: JiraIngestRequest, *, sources_path: str) -> dict:
 
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(md_content)
+    if existing_filepath and existing_filepath != filepath:
+        os.remove(existing_filepath)
 
     # Set file mtime to issue updated time for correct incremental updates
     updated = req.updated or existing_metadata.get('updated', '')
