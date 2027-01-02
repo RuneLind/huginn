@@ -112,6 +112,7 @@ Endpoints:
 - `GET /api/collections` — List loaded collections
 - `GET /api/document/{collection}/{doc_id}` — Full document; `?raw=1` (or `true`) serves the source file byte for byte instead of the stored (cleaned) JSON, for localFiles collections only. `0`/`false`/empty/absent is the JSON form; any other value is a 400
 - `DELETE /api/document/{collection}/{doc_id}` — Soft-delete a document (localFiles collections): moves the source file to `data/deleted/` and triggers a reindex
+- `POST /api/embed` — Turn 1 to 256 texts (1 to 2,000 characters each) into vectors with the embedding model the server already holds. Body `{"texts": ["…"]}`; answer `{"model", "dimensions", "encoding": "f32le-base64", "vectors": [...]}`, one base64 string of little-endian float32 per text, in order, each of length 1. Every text gets the model's query prefix, so compare these vectors with each other, not with an index. 422 for any other body, 503 when no model is loaded; calls run one at a time
 - `GET /api/youtube/transcript/{video_id}?timestamps=1` — A video's transcript, unsummarized; `timestamps=1` returns it collapsed into `### [HH:MM:SS]`-headed two-minute windows instead of one joined string
 - `GET /api/graph/{node_id}` — Knowledge graph node
 - `GET /health` — Health check

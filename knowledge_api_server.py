@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from main.routes.collections import router as collections_router
+from main.routes.embed import router as embed_router
 from main.routes.graph import router as graph_router
 from main.routes.ingest import router as ingest_router
 from main.routes.notion import router as notion_router
@@ -86,6 +87,7 @@ def ready(store: KnowledgeStore = Depends(get_store)):
 
 
 app.include_router(search_router)
+app.include_router(embed_router)
 app.include_router(graph_router)
 app.include_router(notion_router)
 app.include_router(collections_router)

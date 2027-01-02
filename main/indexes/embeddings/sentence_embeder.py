@@ -37,7 +37,14 @@ class SentenceEmbedder:
         return self.model.encode(self.query_prefix + text)
 
     def embed_passages(self, texts):
-        prefixed = [self.passage_prefix + t for t in texts]
+        return self._embed_batched(self.passage_prefix, texts)
+
+    def embed_queries(self, texts):
+        """Many texts with the query prefix, for comparing texts of one kind with each other."""
+        return self._embed_batched(self.query_prefix, texts)
+
+    def _embed_batched(self, prefix, texts):
+        prefixed = [prefix + t for t in texts]
         # Empty rows fill the last batch, so its size is not one more input shape
         # the Mac GPU keeps memory for. encode sorts by length: they stay in that batch.
         fill = -len(prefixed) % PASSAGE_BATCH_SIZE if self._bound_shapes else 0
