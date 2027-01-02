@@ -6,7 +6,7 @@ import traceback
 from typing import Annotated
 
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
@@ -77,20 +77,27 @@ def _embed(embedder, texts: list[str]) -> dict:
 
 
 @router.post("/api/embed")
-async def embed(req: EmbedRequest, store: KnowledgeStore = Depends(get_store)):
+async def embed(req: EmbedRequest, request: Request, store: KnowledgeStore = Depends(get_store)):
     """Turn texts into vectors of length 1, in order, with the loaded search model.
 
     Every text gets the model's QUERY prefix. The caller compares these vectors
     with each other, and both sides are the same kind of text, so one prefix
     serves all. They are not meant for an index, whose side has the passage prefix.
 
-    One call runs at a time. It goes to the GPU in batches, so a search waits for
-    a batch and not for the whole call. The texts are never logged.
+    One call runs at a time. On a Mac it goes to the GPU in batches, so a search
+    waits for a batch and not for the whole call. On a server without a GPU, a
+    search shares the processor for the whole call. The texts are never logged.
     """
     embedder = store.shared_embedder
     if embedder is None:
         raise HTTPException(status_code=503, detail="No embedding model is loaded")
+    # uvicorn stops reading the connection after a body over 64 KB, and then misses
+    # a hang-up. Asking once before the wait makes it read again.
+    await request.is_disconnected()
     async with _one_call_at_a_time:
+        if await request.is_disconnected():
+            # Nobody reads this answer. The model would only hold up the next call and a stop.
+            raise HTTPException(status_code=499, detail="The caller has hung up")
         try:
             return await run_in_threadpool(_embed, embedder, req.texts)
         except Exception as exc:

@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import logging
+import socket
 import threading
 import time
 import types
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import numpy as np
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 from knowledge_api_server import app
@@ -34,7 +36,8 @@ def model(monkeypatch):
     with patch.object(sentence_embeder, "SentenceTransformer", return_value=fake):
         embedder = sentence_embeder.SentenceEmbedder(
             "any-model", query_prefix="query: ", passage_prefix="passage: ")
-    monkeypatch.setattr(embed_route, "_one_call_at_a_time", asyncio.Lock())
+    # The route's own lock, freed from the event loop of the test before this one.
+    monkeypatch.setattr(embed_route._one_call_at_a_time, "_loop", None)
     monkeypatch.setitem(app.dependency_overrides, get_store,
                         lambda: types.SimpleNamespace(shared_embedder=embedder))
     return fake
@@ -125,7 +128,9 @@ def test_no_model_loaded_is_a_503():
 
 def test_a_failing_model_logs_and_answers_without_the_text(model, caplog):
     def fail(texts, **_):
-        raise ValueError(f"cannot read {texts}")
+        error = RuntimeError(f"cannot read {texts}")
+        error.add_note(f"note: {texts}")
+        raise error from KeyError(f"cause: {texts}")
 
     model.encode.side_effect = fail
     with caplog.at_level(logging.DEBUG):
@@ -133,7 +138,7 @@ def test_a_failing_model_logs_and_answers_without_the_text(model, caplog):
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Embedding failed"}
-    assert "ValueError" in caplog.text
+    assert "RuntimeError" in caplog.text
     assert "embed_queries" in caplog.text
     assert SECRET not in caplog.text
 
@@ -178,18 +183,82 @@ def test_two_calls_do_not_run_at_once(model):
 def test_waiting_calls_leave_the_worker_threads_to_searches(model):
     """The pool has 40 threads. /health runs on one, as /api/search does."""
     release = threading.Event()
-    model.encode.side_effect = lambda texts, **_: release.wait(15) and _encode(texts)
+    # A model on the event loop blocks every asyncio timeout too, so a thread ends the wait.
+    gave_up = threading.Timer(5, release.set)
+    model.encode.side_effect = lambda texts, **_: release.wait() and _encode(texts)
 
     async def scenario(client):
         calls = [asyncio.create_task(client.post("/api/embed", json={"texts": ["a"]})) for _ in range(60)]
         try:
             await asyncio.sleep(0.3)
             health = await asyncio.wait_for(client.get("/health"), timeout=3)
+            model_still_ran = not release.is_set()
         finally:
             release.set()
-        return health, await asyncio.gather(*calls)
+        return health, model_still_ran, await asyncio.gather(*calls)
 
-    health, responses = _run(scenario)
+    gave_up.start()
+    try:
+        health, model_still_ran, responses = _run(scenario)
+    finally:
+        gave_up.cancel()
 
+    assert model_still_ran, "/health was answered only after the model was done"
     assert health.status_code == 200
     assert {r.status_code for r in responses} == {200}
+
+
+@pytest.fixture
+def server(model):
+    """The app behind a real uvicorn: a test client never hangs up."""
+    sock = socket.create_server(("127.0.0.1", 0))
+    uv = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_config=None))
+    thread = threading.Thread(target=uv.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    yield sock.getsockname()
+    uv.should_exit = True
+    thread.join(10)
+    sock.close()
+    assert not thread.is_alive()
+
+
+def test_a_waiting_call_whose_client_has_hung_up_never_reaches_the_model(model, server):
+    started, release, encoded = threading.Event(), threading.Event(), []
+
+    def hold(texts, **_):
+        encoded.append(texts[0])
+        started.set()
+        release.wait(10)
+        return _encode(texts)
+
+    model.encode.side_effect = hold
+
+    def send(text, *more):
+        body = json.dumps({"texts": [text, *more]})
+        conn = socket.create_connection(server, timeout=10)
+        conn.sendall(f"POST /api/embed HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n"
+                     f"Connection: close\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
+        return conn
+
+    def let_the_server_catch_up():
+        """It has read what was sent or closed before this, when it answers this."""
+        assert httpx.get("http://%s:%d/health" % server, timeout=5).status_code == 200
+
+    try:
+        running = send("running")
+        assert started.wait(5)
+        # uvicorn stops reading after most bodies over 64 KB, hence more than one of them.
+        gone = [send("gone, short")] + [send("gone, long", *["x" * 2000] * 255) for _ in range(8)]
+        let_the_server_catch_up()
+        stays = send("stays")
+        let_the_server_catch_up()
+        for conn in gone:
+            conn.close()
+        let_the_server_catch_up()
+    finally:
+        release.set()
+
+    for conn in (running, stays):
+        with conn, conn.makefile("rb") as answer:
+            assert answer.readline().split()[1] == b"200"
+    assert encoded == ["query: running", "query: stays"]
