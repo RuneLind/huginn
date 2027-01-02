@@ -91,8 +91,8 @@ async def embed(req: EmbedRequest, request: Request, store: KnowledgeStore = Dep
     embedder = store.shared_embedder
     if embedder is None:
         raise HTTPException(status_code=503, detail="No embedding model is loaded")
-    # uvicorn stops reading the connection after a body over 64 KB, and then misses
-    # a hang-up. Asking once before the wait makes it read again.
+    # uvicorn can stop reading the connection after a large body (seen from about
+    # 250 KB), and then misses a hang-up. Asking once before the wait makes it read again.
     await request.is_disconnected()
     async with _one_call_at_a_time:
         if await request.is_disconnected():

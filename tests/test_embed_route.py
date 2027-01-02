@@ -247,7 +247,7 @@ def test_a_waiting_call_whose_client_has_hung_up_never_reaches_the_model(model, 
     try:
         running = send("running")
         assert started.wait(5)
-        # uvicorn stops reading after most bodies over 64 KB, hence more than one of them.
+        # uvicorn stops reading after some large bodies, hence more than one of them.
         gone = [send("gone, short")] + [send("gone, long", *["x" * 2000] * 255) for _ in range(8)]
         let_the_server_catch_up()
         stays = send("stays")
